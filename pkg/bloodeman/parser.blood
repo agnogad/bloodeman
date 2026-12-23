@@ -1,0 +1,932 @@
+namespace bloodeman
+
+/// Recursive-descent parser with precedence climbing for binary operators.
+/// The tree lives in flat arenas (`exprs`, `stmts`, `lists`, `funcs`), and all
+/// strings it creates are interned in `strs`.
+struct Parser {
+    toks: Vec<bloodeman.Token>
+    pos: u64
+    strs: Vec<str>
+    exprs: Vec<bloodeman.Expr>
+    stmts: Vec<bloodeman.Stmt>
+    lists: Vec<Vec<u64>>
+    funcs: Vec<bloodeman.FuncDef>
+}
+
+/// Parse one JavaScript script into a `Program`.
+pub fn parse(src: str) -> bloodeman.Program fails { bloodeman.JsError } {
+    let toks = bloodeman.lex(src)?
+    let p = bloodeman.Parser {
+        toks: toks
+        pos: 0
+        strs: Vec.with_capacity(32)
+        exprs: Vec.with_capacity(64)
+        stmts: Vec.with_capacity(32)
+        lists: Vec.with_capacity(16)
+        funcs: Vec.with_capacity(8)
+    }
+    let main_list = p.parse_stmt_list(false)?
+    let main = p.add_stmt(bloodeman.StmtKind.Block(main_list), 1)
+    bloodeman.Program {
+        strs: p.strs
+        exprs: p.exprs
+        stmts: p.stmts
+        lists: p.lists
+        funcs: p.funcs
+        main
+    }
+}
+
+fn Parser.kind(p: bloodeman.Parser) -> bloodeman.TokKind {
+    p.toks[p.pos].kind
+}
+
+fn Parser.line(p: bloodeman.Parser) -> u64 {
+    p.toks[p.pos].line
+}
+
+fn Parser.at_p(p: bloodeman.Parser, s: str) -> bool {
+    p.toks[p.pos].kind == bloodeman.TokKind.Punct && p.toks[p.pos].text == s
+}
+
+fn Parser.at_k(p: bloodeman.Parser, s: str) -> bool {
+    p.toks[p.pos].kind == bloodeman.TokKind.Keyword && p.toks[p.pos].text == s
+}
+
+fn Parser.eat_p(mut p: bloodeman.Parser, s: str) -> bool {
+    if p.at_p(s) {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+fn Parser.eat_k(mut p: bloodeman.Parser, s: str) -> bool {
+    if p.at_k(s) {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+fn Parser.expect_p(mut p: bloodeman.Parser, s: str) fails { bloodeman.JsError } {
+    if !p.eat_p(s) {
+        fail p.err("expected '${s}'")
+    }
+}
+
+fn Parser.expect_k(mut p: bloodeman.Parser, s: str) fails { bloodeman.JsError } {
+    if !p.eat_k(s) {
+        fail p.err("expected '${s}'")
+    }
+}
+
+fn Parser.err(p: bloodeman.Parser, msg: str) -> bloodeman.JsError {
+    let line = p.toks[p.pos].line
+    let found = if p.kind() == bloodeman.TokKind.Eof {
+        "end of input"
+    } else {
+        "'${p.toks[p.pos].text}'"
+    }
+    bloodeman.JsError { message: "SyntaxError: ${msg}, found ${found} (line ${line})" }
+}
+
+fn Parser.intern(mut p: bloodeman.Parser, s: str) -> u64 {
+    for i in 0..p.strs.len() {
+        if p.strs[i] == s {
+            return i
+        }
+    }
+    p.strs.push(s.clone())
+    p.strs.len() - 1
+}
+
+fn Parser.add_expr(mut p: bloodeman.Parser, kind: bloodeman.ExprKind, line: u64) -> u64 {
+    p.exprs.push(bloodeman.Expr { kind, line })
+    p.exprs.len() - 1
+}
+
+fn Parser.add_stmt(mut p: bloodeman.Parser, kind: bloodeman.StmtKind, line: u64) -> u64 {
+    p.stmts.push(bloodeman.Stmt { kind, line })
+    p.stmts.len() - 1
+}
+
+fn Parser.add_list(mut p: bloodeman.Parser, move items: Vec<u64>) -> u64 {
+    p.lists.push(move items)
+    p.lists.len() - 1
+}
+
+fn Parser.next_ident(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    if p.kind() != bloodeman.TokKind.Ident {
+        fail p.err("expected identifier")
+    }
+    let raw = p.toks[p.pos].text.clone()
+    p.pos += 1
+    p.intern(raw)
+}
+
+fn Parser.next_prop_name(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let k = p.kind()
+    if k != bloodeman.TokKind.Ident && k != bloodeman.TokKind.Keyword {
+        fail p.err("expected property name")
+    }
+    let raw = p.toks[p.pos].text.clone()
+    p.pos += 1
+    p.intern(raw)
+}
+
+fn Parser.semi(mut p: bloodeman.Parser) fails { bloodeman.JsError } {
+    if p.eat_p(";") { return }
+    if p.kind() == bloodeman.TokKind.Eof { return }
+    if p.at_p("}") { return }
+    if p.toks[p.pos].nl_before { return }
+    fail p.err("expected ';'")
+}
+
+fn Parser.parse_stmt_list(mut p: bloodeman.Parser, until_brace: bool) -> u64 fails { bloodeman.JsError } {
+    let items = Vec.with_capacity(16)
+    loop {
+        if p.kind() == bloodeman.TokKind.Eof { break }
+        if until_brace && p.at_p("}") { break }
+        if p.at_p("}") { break }
+        let s = p.parse_stmt()?
+        items.push(s)
+    }
+    p.add_list(move items)
+}
+
+fn Parser.parse_stmt(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    if p.at_p(";") {
+        p.pos += 1
+        return p.add_stmt(bloodeman.StmtKind.Empty, line)
+    }
+    if p.at_p("{") {
+        p.pos += 1
+        let list = p.parse_stmt_list(true)?
+        p.expect_p("}")?
+        return p.add_stmt(bloodeman.StmtKind.Block(list), line)
+    }
+    if p.at_k("var") || p.at_k("let") || p.at_k("const") {
+        return p.parse_var_decl(true)?
+    }
+    if p.at_k("function") {
+        p.pos += 1
+        let name = p.next_ident()?
+        let fid = p.parse_func_tail(name, false)?
+        return p.add_stmt(bloodeman.StmtKind.FuncDecl(fid), line)
+    }
+    if p.at_k("if") {
+        p.pos += 1
+        p.expect_p("(")?
+        let cond = p.parse_expr()?
+        p.expect_p(")")?
+        let cons = p.parse_stmt()?
+        let alt: u64 = if p.eat_k("else") { p.parse_stmt()? } else { bloodeman.NONE }
+        return p.add_stmt(bloodeman.StmtKind.If(cond, cons, alt), line)
+    }
+    if p.at_k("while") {
+        p.pos += 1
+        p.expect_p("(")?
+        let cond = p.parse_expr()?
+        p.expect_p(")")?
+        let body = p.parse_stmt()?
+        return p.add_stmt(bloodeman.StmtKind.While(cond, body), line)
+    }
+    if p.at_k("do") {
+        p.pos += 1
+        let body = p.parse_stmt()?
+        p.expect_k("while")?
+        p.expect_p("(")?
+        let cond = p.parse_expr()?
+        p.expect_p(")")?
+        let _ = p.eat_p(";")
+        return p.add_stmt(bloodeman.StmtKind.DoWhile(body, cond), line)
+    }
+    if p.at_k("for") {
+        return p.parse_for()?
+    }
+    if p.at_k("return") {
+        p.pos += 1
+        let mut_e: u64 = bloodeman.NONE
+        if !p.at_p(";") && !p.at_p("}") && p.kind() != bloodeman.TokKind.Eof && !p.toks[p.pos].nl_before {
+            mut_e = p.parse_expr()?
+        }
+        p.semi()?
+        return p.add_stmt(bloodeman.StmtKind.Return(mut_e), line)
+    }
+    if p.at_k("break") {
+        p.pos += 1
+        p.semi()?
+        return p.add_stmt(bloodeman.StmtKind.Break, line)
+    }
+    if p.at_k("continue") {
+        p.pos += 1
+        p.semi()?
+        return p.add_stmt(bloodeman.StmtKind.Continue, line)
+    }
+    if p.at_k("throw") {
+        p.pos += 1
+        let e = p.parse_expr()?
+        p.semi()?
+        return p.add_stmt(bloodeman.StmtKind.Throw(e), line)
+    }
+    if p.at_k("try") {
+        return p.parse_try()?
+    }
+    if p.at_k("switch") {
+        return p.parse_switch()?
+    }
+    if p.at_k("class") {
+        fail p.err("classes are not supported yet")
+    }
+    let e = p.parse_expr()?
+    p.semi()?
+    p.add_stmt(bloodeman.StmtKind.Expr(e), line)
+}
+
+fn Parser.parse_var_decl(mut p: bloodeman.Parser, consume_semi: bool) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    let kw = p.toks[p.pos].text.clone()
+    let dk: u64 = if kw == "var" { 0 } else if kw == "let" { 1 } else { 2 }
+    p.pos += 1
+    let items = Vec.with_capacity(8)
+    loop {
+        let name = p.next_ident()?
+        items.push(name)
+        let init: u64 = if p.eat_p("=") { p.parse_assignment()? } else { bloodeman.NONE }
+        items.push(init)
+        if !p.eat_p(",") { break }
+    }
+    if consume_semi { p.semi()? }
+    let list = p.add_list(move items)
+    p.add_stmt(bloodeman.StmtKind.VarDecl(dk, list), line)
+}
+
+fn Parser.parse_for(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    p.pos += 1
+    p.expect_p("(")?
+    if p.at_k("var") || p.at_k("let") || p.at_k("const") {
+        let save = p.pos
+        p.pos += 1
+        if p.kind() == bloodeman.TokKind.Ident {
+            let name = p.next_ident()?
+            let is_of = p.kind() == bloodeman.TokKind.Ident && p.toks[p.pos].text == "of"
+            if p.at_k("in") || is_of {
+                p.pos += 1
+                let iter = p.parse_expr()?
+                p.expect_p(")")?
+                let body = p.parse_stmt()?
+                return p.add_stmt(bloodeman.StmtKind.ForEach(is_of, name, iter, body), line)
+            }
+        }
+        p.pos = save
+        let init = p.parse_var_decl(false)?
+        p.expect_p(";")?
+        return p.parse_for_rest(init, line)?
+    }
+    let init: u64 = if p.at_p(";") {
+        bloodeman.NONE
+    } else {
+        let e = p.parse_expr()?
+        p.add_stmt(bloodeman.StmtKind.Expr(e), line)
+    }
+    p.expect_p(";")?
+    p.parse_for_rest(init, line)?
+}
+
+fn Parser.parse_for_rest(mut p: bloodeman.Parser, init: u64, line: u64) -> u64 fails { bloodeman.JsError } {
+    let cond: u64 = if p.at_p(";") { bloodeman.NONE } else { p.parse_expr()? }
+    p.expect_p(";")?
+    let update: u64 = if p.at_p(")") { bloodeman.NONE } else { p.parse_expr()? }
+    p.expect_p(")")?
+    let body = p.parse_stmt()?
+    p.add_stmt(bloodeman.StmtKind.For(init, cond, update, body), line)
+}
+
+fn Parser.parse_try(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    p.pos += 1
+    p.expect_p("{")?
+    let tb = p.parse_stmt_list(true)?
+    p.expect_p("}")?
+    let mut_cp: u64 = bloodeman.NONE
+    let mut_cb: u64 = bloodeman.NONE
+    let mut_fb: u64 = bloodeman.NONE
+    if p.at_k("catch") {
+        p.pos += 1
+        if p.eat_p("(") {
+            mut_cp = p.next_ident()?
+            p.expect_p(")")?
+        }
+        p.expect_p("{")?
+        mut_cb = p.parse_stmt_list(true)?
+        p.expect_p("}")?
+    }
+    if p.at_k("finally") {
+        p.pos += 1
+        p.expect_p("{")?
+        mut_fb = p.parse_stmt_list(true)?
+        p.expect_p("}")?
+    }
+    if mut_cb == bloodeman.NONE && mut_fb == bloodeman.NONE {
+        fail p.err("try requires catch or finally")
+    }
+    p.add_stmt(bloodeman.StmtKind.Try(tb, mut_cp, mut_cb, mut_fb), line)
+}
+
+fn Parser.parse_switch(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    p.pos += 1
+    p.expect_p("(")?
+    let disc = p.parse_expr()?
+    p.expect_p(")")?
+    p.expect_p("{")?
+    let items = Vec.with_capacity(8)
+    loop {
+        if p.at_p("}") || p.kind() == bloodeman.TokKind.Eof { break }
+        let cond: u64 = if p.at_k("case") {
+            p.pos += 1
+            p.parse_expr()?
+        } else if p.at_k("default") {
+            p.pos += 1
+            bloodeman.NONE
+        } else {
+            fail p.err("expected 'case' or 'default'")
+        }
+        p.expect_p(":")?
+        let body = Vec.with_capacity(8)
+        loop {
+            if p.at_p("}") || p.kind() == bloodeman.TokKind.Eof { break }
+            if p.at_k("case") || p.at_k("default") { break }
+            body.push(p.parse_stmt()?)
+        }
+        let blist = p.add_list(move body)
+        items.push(cond)
+        items.push(blist)
+    }
+    p.expect_p("}")?
+    let cases = p.add_list(move items)
+    p.add_stmt(bloodeman.StmtKind.Switch(disc, cases), line)
+}
+
+fn Parser.parse_func_tail(mut p: bloodeman.Parser, name: u64, is_arrow: bool) -> u64 fails { bloodeman.JsError } {
+    p.expect_p("(")?
+    let params = Vec.with_capacity(4)
+    if !p.at_p(")") {
+        loop {
+            params.push(p.next_ident()?)
+            if !p.eat_p(",") { break }
+        }
+    }
+    p.expect_p(")")?
+    p.expect_p("{")?
+    let body = p.parse_stmt_list(true)?
+    p.expect_p("}")?
+    p.funcs.push(bloodeman.FuncDef { name, params: move params, body, body_expr: bloodeman.NONE, is_arrow })
+    p.funcs.len() - 1
+}
+
+fn assign_op(text: str) -> Option<bloodeman.AssignOp> {
+    if text == "=" { return .Some(.Assign) }
+    if text == "+=" { return .Some(.Add) }
+    if text == "-=" { return .Some(.Sub) }
+    if text == "*=" { return .Some(.Mul) }
+    if text == "/=" { return .Some(.Div) }
+    if text == "%=" { return .Some(.Mod) }
+    if text == "**=" { return .Some(.Pow) }
+    if text == "&&=" { return .Some(.And) }
+    if text == "||=" { return .Some(.Or) }
+    if text == "??=" { return .Some(.Nullish) }
+    if text == "&=" { return .Some(.BitAnd) }
+    if text == "|=" { return .Some(.BitOr) }
+    if text == "^=" { return .Some(.BitXor) }
+    if text == "<<=" { return .Some(.Shl) }
+    if text == ">>=" { return .Some(.Shr) }
+    if text == ">>>=" { return .Some(.UShr) }
+    .None
+}
+
+fn bin_prec(text: str, is_kw: bool) -> u64 {
+    if is_kw {
+        if text == "in" || text == "instanceof" { return 8 }
+        return 0
+    }
+    if text == "??" { return 1 }
+    if text == "||" { return 2 }
+    if text == "&&" { return 3 }
+    if text == "|" { return 4 }
+    if text == "^" { return 5 }
+    if text == "&" { return 6 }
+    if text == "==" || text == "!=" || text == "===" || text == "!==" { return 7 }
+    if text == "<" || text == "<=" || text == ">" || text == ">=" { return 8 }
+    if text == "<<" || text == ">>" || text == ">>>" { return 9 }
+    if text == "+" || text == "-" { return 10 }
+    if text == "*" || text == "/" || text == "%" { return 11 }
+    if text == "**" { return 12 }
+    0
+}
+
+fn bin_op(text: str) -> bloodeman.BinOp {
+    if text == "+" { return .Add }
+    if text == "-" { return .Sub }
+    if text == "*" { return .Mul }
+    if text == "/" { return .Div }
+    if text == "%" { return .Mod }
+    if text == "**" { return .Pow }
+    if text == "==" { return .Eq }
+    if text == "!=" { return .Neq }
+    if text == "===" { return .StrictEq }
+    if text == "!==" { return .StrictNeq }
+    if text == "<" { return .Lt }
+    if text == "<=" { return .Le }
+    if text == ">" { return .Gt }
+    if text == ">=" { return .Ge }
+    if text == "&" { return .BitAnd }
+    if text == "|" { return .BitOr }
+    if text == "^" { return .BitXor }
+    if text == "<<" { return .Shl }
+    if text == ">>" { return .Shr }
+    if text == ">>>" { return .UShr }
+    if text == "in" { return .In }
+    if text == "instanceof" { return .Instanceof }
+    if text == "&&" { return .And }
+    if text == "||" { return .Or }
+    .Nullish
+}
+
+fn Parser.is_arrow_ahead(p: bloodeman.Parser) -> bool {
+    if !p.at_p("(") { return false }
+    let j = p.pos + 1
+    let depth: u64 = 1
+    loop {
+        if j >= p.toks.len() { return false }
+        let k = p.toks[j].kind
+        if k == bloodeman.TokKind.Eof { return false }
+        if k == bloodeman.TokKind.Punct && p.toks[j].text == "(" {
+            depth += 1
+        } else if k == bloodeman.TokKind.Punct && p.toks[j].text == ")" {
+            depth -= 1
+            if depth == 0 {
+                let n = j + 1
+                if n >= p.toks.len() { return false }
+                return p.toks[n].kind == bloodeman.TokKind.Punct && p.toks[n].text == "=>"
+            }
+        }
+        j += 1
+    }
+}
+
+fn Parser.parse_arrow_body(mut p: bloodeman.Parser, move params: Vec<u64>, line: u64) -> u64 fails { bloodeman.JsError } {
+    let mut_body: u64 = bloodeman.NONE
+    let mut_body_expr: u64 = bloodeman.NONE
+    if p.at_p("{") {
+        p.pos += 1
+        mut_body = p.parse_stmt_list(true)?
+        p.expect_p("}")?
+    } else {
+        mut_body_expr = p.parse_assignment()?
+    }
+    p.funcs.push(bloodeman.FuncDef {
+        name: bloodeman.NONE
+        params: move params
+        body: mut_body
+        body_expr: mut_body_expr
+        is_arrow: true
+    })
+    let fid = p.funcs.len() - 1
+    p.add_expr(bloodeman.ExprKind.Func(fid), line)
+}
+
+fn Parser.parse_expr(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    let first = p.parse_assignment()?
+    if !p.at_p(",") { return first }
+    let items = Vec.with_capacity(4)
+    items.push(first)
+    while p.eat_p(",") {
+        items.push(p.parse_assignment()?)
+    }
+    let list = p.add_list(move items)
+    p.add_expr(bloodeman.ExprKind.Seq(list), line)
+}
+
+fn Parser.parse_assignment(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    if p.kind() == bloodeman.TokKind.Ident && p.pos + 1 < p.toks.len()
+        && p.toks[p.pos + 1].kind == bloodeman.TokKind.Punct && p.toks[p.pos + 1].text == "=>" {
+        let name = p.next_ident()?
+        p.pos += 1
+        let params = Vec.with_capacity(1)
+        params.push(name)
+        return p.parse_arrow_body(move params, line)?
+    }
+    if p.is_arrow_ahead() {
+        p.pos += 1
+        let params = Vec.with_capacity(4)
+        if !p.at_p(")") {
+            loop {
+                params.push(p.next_ident()?)
+                if !p.eat_p(",") { break }
+            }
+        }
+        p.expect_p(")")?
+        p.expect_p("=>")?
+        return p.parse_arrow_body(move params, line)?
+    }
+    let left = p.parse_conditional()?
+    let is_punct = p.kind() == bloodeman.TokKind.Punct
+    if is_punct {
+        let text = p.toks[p.pos].text.clone()
+        let maybe = assign_op(text)
+        if maybe is .Some(op) {
+            p.pos += 1
+            let ok = match p.exprs[left].kind {
+                .Ident(_) => true
+                .Member(_, _, _) => true
+                _ => false
+            }
+            if !ok {
+                fail p.err("invalid assignment target")
+            }
+            let right = p.parse_assignment()?
+            return p.add_expr(bloodeman.ExprKind.Assign(op, left, right), line)
+        }
+    }
+    left
+}
+
+fn Parser.parse_conditional(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    let cond = p.parse_binary(1)?
+    if p.eat_p("?") {
+        let cons = p.parse_assignment()?
+        p.expect_p(":")?
+        let alt = p.parse_assignment()?
+        return p.add_expr(bloodeman.ExprKind.Cond(cond, cons, alt), line)
+    }
+    cond
+}
+
+fn Parser.parse_binary(mut p: bloodeman.Parser, min_prec: u64) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    let left = p.parse_unary()?
+    loop {
+        let k = p.kind()
+        let is_kw = k == bloodeman.TokKind.Keyword
+        let is_p = k == bloodeman.TokKind.Punct
+        if !is_kw && !is_p { break }
+        let text = p.toks[p.pos].text.clone()
+        let prec = bin_prec(text, is_kw)
+        if prec == 0 || prec < min_prec { break }
+        let op = bin_op(text)
+        p.pos += 1
+        let next_min = match op {
+            .Pow => prec
+            _ => prec + 1
+        }
+        let right = p.parse_binary(next_min)?
+        left = p.add_expr(bloodeman.ExprKind.Binary(op, left, right), line)
+    }
+    left
+}
+
+fn Parser.parse_new(mut p: bloodeman.Parser, line: u64) -> u64 fails { bloodeman.JsError } {
+    let callee = p.parse_primary()?
+    let mut_c = callee
+    loop {
+        if p.at_p(".") {
+            p.pos += 1
+            let key = p.next_prop_name()?
+            mut_c = p.add_expr(bloodeman.ExprKind.Member(mut_c, key, false), line)
+        } else if p.at_p("[") {
+            p.pos += 1
+            let ke = p.parse_expr()?
+            p.expect_p("]")?
+            mut_c = p.add_expr(bloodeman.ExprKind.Member(mut_c, ke, true), line)
+        } else {
+            break
+        }
+    }
+    let args: u64 = if p.at_p("(") { p.parse_args()? } else { p.add_list([]) }
+    p.add_expr(bloodeman.ExprKind.New(mut_c, args), line)
+}
+
+fn Parser.parse_unary(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    let k = p.kind()
+    if k == bloodeman.TokKind.Punct || k == bloodeman.TokKind.Keyword {
+        let t = p.toks[p.pos].text.clone()
+        if t == "!" {
+            p.pos += 1
+            let e = p.parse_unary()?
+            return p.add_expr(bloodeman.ExprKind.Unary(.Not, e), line)
+        }
+        if t == "~" {
+            p.pos += 1
+            let e = p.parse_unary()?
+            return p.add_expr(bloodeman.ExprKind.Unary(.BitNot, e), line)
+        }
+        if t == "+" {
+            p.pos += 1
+            let e = p.parse_unary()?
+            return p.add_expr(bloodeman.ExprKind.Unary(.Pos, e), line)
+        }
+        if t == "-" {
+            p.pos += 1
+            let e = p.parse_unary()?
+            return p.add_expr(bloodeman.ExprKind.Unary(.Neg, e), line)
+        }
+        if k == bloodeman.TokKind.Keyword {
+            if t == "typeof" {
+                p.pos += 1
+                let e = p.parse_unary()?
+                return p.add_expr(bloodeman.ExprKind.Unary(.Typeof, e), line)
+            }
+            if t == "void" {
+                p.pos += 1
+                let e = p.parse_unary()?
+                return p.add_expr(bloodeman.ExprKind.Unary(.Void, e), line)
+            }
+            if t == "delete" {
+                p.pos += 1
+                let e = p.parse_unary()?
+                return p.add_expr(bloodeman.ExprKind.Unary(.Delete, e), line)
+            }
+        }
+        if t == "++" || t == "--" {
+            let inc = t == "++"
+            p.pos += 1
+            let e = p.parse_unary()?
+            let ok = match p.exprs[e].kind {
+                .Ident(_) => true
+                .Member(_, _, _) => true
+                _ => false
+            }
+            if !ok {
+                fail p.err("invalid update target")
+            }
+            return p.add_expr(bloodeman.ExprKind.Update(inc, true, e), line)
+        }
+        if k == bloodeman.TokKind.Keyword && t == "new" {
+            p.pos += 1
+            return p.parse_new(line)?
+        }
+    }
+    p.parse_postfix()?
+}
+
+fn Parser.parse_args(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    p.expect_p("(")?
+    let items = Vec.with_capacity(4)
+    if !p.at_p(")") {
+        loop {
+            items.push(p.parse_assignment()?)
+            if !p.eat_p(",") { break }
+        }
+    }
+    p.expect_p(")")?
+    p.add_list(move items)
+}
+
+fn Parser.parse_postfix(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    let mut_e = p.parse_primary()?
+    loop {
+        if p.at_p(".") {
+            p.pos += 1
+            let key = p.next_prop_name()?
+            mut_e = p.add_expr(bloodeman.ExprKind.Member(mut_e, key, false), line)
+        } else if p.at_p("?.") {
+            p.pos += 1
+            if p.at_p("(") {
+                let args = p.parse_args()?
+                mut_e = p.add_expr(bloodeman.ExprKind.Call(mut_e, args), line)
+            } else {
+                let key = p.next_prop_name()?
+                mut_e = p.add_expr(bloodeman.ExprKind.Member(mut_e, key, false), line)
+            }
+        } else if p.at_p("[") {
+            p.pos += 1
+            let ke = p.parse_expr()?
+            p.expect_p("]")?
+            mut_e = p.add_expr(bloodeman.ExprKind.Member(mut_e, ke, true), line)
+        } else if p.at_p("(") {
+            let args = p.parse_args()?
+            mut_e = p.add_expr(bloodeman.ExprKind.Call(mut_e, args), line)
+        } else if p.at_p("++") && !p.toks[p.pos].nl_before {
+            p.pos += 1
+            mut_e = p.add_expr(bloodeman.ExprKind.Update(true, false, mut_e), line)
+        } else if p.at_p("--") && !p.toks[p.pos].nl_before {
+            p.pos += 1
+            mut_e = p.add_expr(bloodeman.ExprKind.Update(false, false, mut_e), line)
+        } else {
+            break
+        }
+    }
+    mut_e
+}
+
+fn Parser.parse_primary(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    let k = p.kind()
+    if k == bloodeman.TokKind.Num {
+        let n = p.toks[p.pos].num
+        p.pos += 1
+        return p.add_expr(bloodeman.ExprKind.Num(n), line)
+    }
+    if k == bloodeman.TokKind.Str {
+        let raw = p.toks[p.pos].text.clone()
+        p.pos += 1
+        let id = p.intern(raw)
+        return p.add_expr(bloodeman.ExprKind.Str(id), line)
+    }
+    if k == bloodeman.TokKind.TplNoSub {
+        let raw = p.toks[p.pos].text.clone()
+        p.pos += 1
+        let id = p.intern(raw)
+        return p.add_expr(bloodeman.ExprKind.Str(id), line)
+    }
+    if k == bloodeman.TokKind.TplHead {
+        let head = p.toks[p.pos].text.clone()
+        p.pos += 1
+        let parts = Vec.with_capacity(4)
+        let hid = p.intern(head)
+        parts.push(p.add_expr(bloodeman.ExprKind.Str(hid), line))
+        loop {
+            let e = p.parse_expr()?
+            parts.push(e)
+            let tk = p.kind()
+            if tk == bloodeman.TokKind.TplMiddle {
+                let chunk = p.toks[p.pos].text.clone()
+                p.pos += 1
+                let cid = p.intern(chunk)
+                parts.push(p.add_expr(bloodeman.ExprKind.Str(cid), line))
+            } else if tk == bloodeman.TokKind.TplTail {
+                let chunk = p.toks[p.pos].text.clone()
+                p.pos += 1
+                let cid = p.intern(chunk)
+                parts.push(p.add_expr(bloodeman.ExprKind.Str(cid), line))
+                break
+            } else {
+                fail p.err("malformed template literal")
+            }
+        }
+        let list = p.add_list(move parts)
+        return p.add_expr(bloodeman.ExprKind.Template(list), line)
+    }
+    if k == bloodeman.TokKind.Ident {
+        let raw = p.toks[p.pos].text.clone()
+        if raw == "async" && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].text == "function" {
+            p.pos += 1
+            return p.parse_primary()?
+        }
+        if raw == "await" {
+            p.pos += 1
+            return p.parse_unary()?
+        }
+        if raw == "function" {
+            p.pos += 1
+            return p.parse_func_expr(line)?
+        }
+        p.pos += 1
+        let id = p.intern(raw)
+        return p.add_expr(bloodeman.ExprKind.Ident(id), line)
+    }
+    if k == bloodeman.TokKind.Keyword {
+        let t = p.toks[p.pos].text.clone()
+        if t == "true" {
+            p.pos += 1
+            return p.add_expr(bloodeman.ExprKind.Bool(true), line)
+        }
+        if t == "false" {
+            p.pos += 1
+            return p.add_expr(bloodeman.ExprKind.Bool(false), line)
+        }
+        if t == "null" {
+            p.pos += 1
+            return p.add_expr(bloodeman.ExprKind.Null, line)
+        }
+        if t == "this" {
+            p.pos += 1
+            return p.add_expr(bloodeman.ExprKind.This, line)
+        }
+        if t == "function" {
+            p.pos += 1
+            return p.parse_func_expr(line)?
+        }
+        if t == "new" {
+            p.pos += 1
+            return p.parse_new(line)?
+        }
+        fail p.err("unexpected keyword")
+    }
+    if k == bloodeman.TokKind.Punct {
+        if p.at_p("(") {
+            p.pos += 1
+            let e = p.parse_expr()?
+            p.expect_p(")")?
+            return e
+        }
+        if p.at_p("[") {
+            p.pos += 1
+            let items = Vec.with_capacity(4)
+            if !p.at_p("]") {
+                loop {
+                    items.push(p.parse_assignment()?)
+                    if !p.eat_p(",") { break }
+                    if p.at_p("]") { break }
+                }
+            }
+            p.expect_p("]")?
+            let list = p.add_list(move items)
+            return p.add_expr(bloodeman.ExprKind.Array(list), line)
+        }
+        if p.at_p("{") {
+            return p.parse_object_literal()?
+        }
+    }
+    fail p.err("expected expression")
+}
+
+fn Parser.parse_func_expr(mut p: bloodeman.Parser, line: u64) -> u64 fails { bloodeman.JsError } {
+    let name: u64 = if p.kind() == bloodeman.TokKind.Ident {
+        p.next_ident()?
+    } else {
+        bloodeman.NONE
+    }
+    let fid = p.parse_func_tail(name, false)?
+    p.add_expr(bloodeman.ExprKind.Func(fid), line)
+}
+
+fn Parser.parse_object_literal(mut p: bloodeman.Parser) -> u64 fails { bloodeman.JsError } {
+    let line = p.line()
+    p.expect_p("{")?
+    let pairs = Vec.with_capacity(8)
+    loop {
+        if p.at_p("}") || p.kind() == bloodeman.TokKind.Eof { break }
+        let k = p.kind()
+        let mut_key: u64 = 0
+        let mut_is_ident = false
+        if p.at_p("[") {
+            p.pos += 1
+            mut_key = p.parse_assignment()?
+            p.expect_p("]")?
+        } else if k == bloodeman.TokKind.Num {
+            let n = p.toks[p.pos].num
+            p.pos += 1
+            let txt = if n == std.f64.floor(n) && std.f64.abs(n) < 1.0e15 {
+                std.text.show(n.to_i64())
+            } else {
+                "${n}"
+            }
+            let id = p.intern(txt)
+            mut_key = p.add_expr(bloodeman.ExprKind.Str(id), line)
+        } else if k == bloodeman.TokKind.Ident || k == bloodeman.TokKind.Keyword || k == bloodeman.TokKind.Str {
+            let raw = p.toks[p.pos].text.clone()
+            mut_is_ident = k == bloodeman.TokKind.Ident
+            p.pos += 1
+            let id = p.intern(raw)
+            mut_key = p.add_expr(bloodeman.ExprKind.Str(id), line)
+        } else {
+            fail p.err("expected property name")
+        }
+        let mut_val: u64 = 0
+        if p.eat_p(":") {
+            mut_val = p.parse_assignment()?
+        } else if p.at_p("(") {
+            let fid = p.parse_func_tail(bloodeman.NONE, false)?
+            mut_val = p.add_expr(bloodeman.ExprKind.Func(fid), line)
+        } else if mut_is_ident && p.exprs[mut_key].kind is .Str(kid) {
+            mut_val = p.add_expr(bloodeman.ExprKind.Ident(kid), line)
+        } else {
+            fail p.err("expected ':'")
+        }
+        pairs.push(mut_key)
+        pairs.push(mut_val)
+        if !p.eat_p(",") { break }
+    }
+    p.expect_p("}")?
+    let list = p.add_list(move pairs)
+    p.add_expr(bloodeman.ExprKind.Object(list), line)
+}
+
+test "parser builds statements and precedence" {
+    let prog = bloodeman.parse("let x = 1 + 2 * 3; function f(a, b) { return a * b } x; const g = () => x + 1;")?
+    match prog.stmts[prog.main].kind {
+        .Block(list) => assert prog.lists[list].len() == 4
+        _ => assert false
+    }
+    assert prog.funcs.len() == 2
+    assert prog.funcs[0].params.len() == 2
+    match prog.stmts[0].kind {
+        .VarDecl(k, _) => assert k == 1
+        _ => assert false
+    }
+    let arrow = prog.funcs[1]
+    assert arrow.is_arrow && arrow.params.len() == 0 && arrow.body_expr != bloodeman.NONE
+    ()
+}

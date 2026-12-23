@@ -1,0 +1,1820 @@
+namespace bloodeman
+
+/// A dynamic function closure: static function definition plus the captured
+/// environment and lexical `this` (used by arrows).
+@derive(Copy)
+pub struct Closure {
+    pub def: u64
+    pub env: u64
+    pub this: bloodeman.Value
+    pub is_arrow: bool
+}
+
+/// Lexical environment. Scopes form a parent chain in `Vm.envs`.
+pub struct Env {
+    pub parent: u64
+    pub vars: Vec<(u64, bloodeman.Value)>
+}
+
+/// Heap object: own properties in insertion order, a shape tag and an optional
+/// prototype link.
+pub struct Obj {
+    pub props: Vec<(u64, bloodeman.Value)>
+    pub kind: bloodeman.ObjKind
+    pub proto: u64
+}
+
+/// Completion produced by executing a statement.
+@derive(Copy)
+pub enum Flow {
+    Normal
+    Break
+    Continue
+    Return(bloodeman.Value)
+}
+
+/// The Bloodeman virtual machine: arenas, environments, exceptions and output.
+pub struct Vm {
+    pub strs: Vec<str>
+    pub objs: Vec<Obj>
+    pub arrays: Vec<Vec<bloodeman.Value>>
+    pub exprs: Vec<bloodeman.Expr>
+    pub stmts: Vec<bloodeman.Stmt>
+    pub lists: Vec<Vec<u64>>
+    pub funcs: Vec<bloodeman.FuncDef>
+    pub envs: Vec<Env>
+    pub closures: Vec<Closure>
+    pub globals: u64
+    pub object_proto: u64
+    pub pending: bloodeman.Value
+    pub has_pending: bool
+    pub output: str
+    pub rng: i64
+    pub global_env: u64
+    pub main: u64
+}
+
+pub fn Vm.from_program(move prog: bloodeman.Program) -> bloodeman.Vm {
+    let vm = bloodeman.Vm {
+        strs: prog.strs
+        objs: Vec.with_capacity(64)
+        arrays: Vec.with_capacity(32)
+        exprs: prog.exprs
+        stmts: prog.stmts
+        lists: prog.lists
+        funcs: prog.funcs
+        envs: Vec.with_capacity(16)
+        closures: Vec.with_capacity(16)
+        globals: 0
+        object_proto: bloodeman.NONE
+        pending: bloodeman.Value.Undefined
+        has_pending: false
+        output: ""
+        rng: 123456789
+        global_env: 0
+        main: prog.main
+    }
+    vm.globals = vm.new_plain()
+    vm.object_proto = vm.new_plain()
+    vm.objs[vm.globals].proto = vm.object_proto
+    vm.envs.push(bloodeman.Env { parent: bloodeman.NONE, vars: Vec.with_capacity(16) })
+    vm.install_builtins()
+    vm
+}
+
+// ---------------------------------------------------------------- strings ---
+
+pub fn Vm.intern(mut vm: bloodeman.Vm, s: str) -> u64 {
+    for i in 0..vm.strs.len() {
+        if vm.strs[i] == s {
+            return i
+        }
+    }
+    vm.strs.push(s.clone())
+    vm.strs.len() - 1
+}
+
+pub fn Vm.str_clone(vm: bloodeman.Vm, id: u64) -> str {
+    vm.strs[id].clone()
+}
+
+/// JavaScript Number-to-String formatting.
+pub fn format_num(n: f64) -> str {
+    if std.f64.is_nan(n) { return "NaN" }
+    if std.f64.is_infinite(n) {
+        if n > 0.0 { return "Infinity" } else { return "-Infinity" }
+    }
+    if n == 0.0 { return "0" }
+    let a = std.f64.abs(n)
+    if n == std.f64.floor(n) && a < 1.0e15 {
+        return "${n.to_i64()}"
+    }
+    let s = "${n}"
+    if s.ends_with(".0") {
+        return s[0..s.len() - 2].clone()
+    }
+    let epos = try { s.find("e")? } catch {
+        std.NotFound { .. } => { return s }
+    }
+    let after = s[epos + 1..].clone()
+    if !after.starts_with("-") && !after.starts_with("+") {
+        let head = s[0..epos].clone()
+        return "${head}e+${after}"
+    }
+    s
+}
+
+pub fn Vm.to_str_id(mut vm: bloodeman.Vm, v: bloodeman.Value) -> u64 {
+    match v {
+        .Undefined => vm.intern("undefined")
+        .Null => vm.intern("null")
+        .Bool(b) => if b { vm.intern("true") } else { vm.intern("false") }
+        .Num(n) => { let s = format_num(n); vm.intern(s) }
+        .Str(id) => id
+        .Obj(oid) => vm.obj_to_str_id(oid)
+    }
+}
+
+fn Vm.obj_to_str_id(mut vm: bloodeman.Vm, oid: u64) -> u64 {
+    match vm.objs[oid].kind {
+        .Array(aid) => {
+            let out = ""
+            let n = vm.arrays[aid].len()
+            for i in 0..n {
+                if i > 0 { std.text.push(mut out, ",") }
+                let ev = vm.arrays[aid][i]
+                match ev {
+                    .Undefined => {}
+                    .Null => {}
+                    _ => {
+                        let eid = vm.to_str_id(ev)
+                        let es = vm.strs[eid].clone()
+                        std.text.push(mut out, es)
+                    }
+                }
+            }
+            vm.intern(out)
+        }
+        .Error(mid) => {
+            let msg = vm.strs[mid].clone()
+            let kname = vm.intern("name")
+            let nm = match vm.own_get(oid, kname) {
+                .Some(v) => v
+                .None => bloodeman.Value.Undefined
+            }
+            let nms = match nm {
+                .Str(id) => vm.strs[id].clone()
+                _ => "Error".clone()
+            }
+            if msg.len() == 0 { vm.intern(nms) }
+            else { let s = "${nms}: ${msg}"; vm.intern(s) }
+        }
+        .Func(_) => vm.intern("function () { [Bloodeman code] }")
+        .Native(nid) => {
+            let nm = vm.strs[nid].clone()
+            let s = "function ${nm}() { [native code] }"
+            vm.intern(s)
+        }
+        .Plain => vm.intern("[object Object]")
+    }
+}
+
+pub fn Vm.to_prop_key(mut vm: bloodeman.Vm, v: bloodeman.Value) -> u64 {
+    match v {
+        .Str(id) => id
+        _ => vm.to_str_id(v)
+    }
+}
+
+// -------------------------------------------------------------- coercion ---
+
+pub fn Vm.to_bool(mut vm: bloodeman.Vm, v: bloodeman.Value) -> bool {
+    match v {
+        .Undefined => false
+        .Null => false
+        .Bool(b) => b
+        .Num(n) => n != 0.0 && !std.f64.is_nan(n)
+        .Str(id) => vm.strs[id].len() > 0
+        .Obj(_) => true
+    }
+}
+
+pub fn is_nullish(v: bloodeman.Value) -> bool {
+    match v {
+        .Undefined => true
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn Vm.to_num(mut vm: bloodeman.Vm, v: bloodeman.Value) -> f64 {
+    match v {
+        .Undefined => std.f64.NAN
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Num(n) => n
+        .Str(id) => {
+            let s = vm.strs[id].clone()
+            str_to_num(s)
+        }
+        .Obj(oid) => {
+            let to_s = match vm.objs[oid].kind {
+                .Array(_) => true
+                _ => false
+            }
+            if to_s {
+                let sid = vm.obj_to_str_id(oid)
+                let s = vm.strs[sid].clone()
+                str_to_num(s)
+            } else {
+                std.f64.NAN
+            }
+        }
+    }
+}
+
+fn str_to_num(s: str) -> f64 {
+    let t = s.trim()
+    if t.len() == 0 { return 0.0 }
+    if t == "Infinity" || t == "+Infinity" { return std.f64.INFINITY }
+    if t == "-Infinity" { return std.f64.NEG_INFINITY }
+    if t == "NaN" { return std.f64.NAN }
+    if t.len() > 2 && (t.starts_with("0x") || t.starts_with("0X")) {
+        let v: f64 = 0.0
+        for i in 2..t.len() {
+            let h = bloodeman.hex_digit(t.byte(i))
+            if h < 0 { return std.f64.NAN }
+            v = v * 16.0 + h.to_f64()
+        }
+        return v
+    }
+    let r = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => std.f64.NAN
+    }
+    r
+}
+
+fn hex_digit(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10 }
+    -1
+}
+
+pub fn Vm.to_primitive(mut vm: bloodeman.Vm, v: bloodeman.Value) -> bloodeman.Value {
+    match v {
+        .Obj(oid) => {
+            let sid = vm.obj_to_str_id(oid)
+            bloodeman.Value.Str(sid)
+        }
+        _ => v
+    }
+}
+
+/// JS ToInt32 result as i64.
+pub fn to_i32(n: f64) -> i64 {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) || n == 0.0 { return 0 }
+    let t = std.f64.trunc(n)
+    let m = t - std.f64.floor(t / 4294967296.0) * 4294967296.0
+    if m >= 2147483648.0 { (m - 4294967296.0).to_i64() }
+    else { m.to_i64() }
+}
+
+pub fn i32_to_f64(x: i64) -> f64 {
+    let m = x % 4294967296
+    if m < 0 { (m + 4294967296).to_f64() } else { m.to_f64() }
+}
+
+pub fn wrap_i32(x: i64) -> i64 {
+    let m = x % 4294967296
+    let u = if m < 0 { m + 4294967296 } else { m }
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+// --------------------------------------------------------------- objects ---
+
+pub fn Vm.new_plain(mut vm: bloodeman.Vm) -> u64 {
+    vm.objs.push(bloodeman.Obj { props: Vec.with_capacity(4), kind: bloodeman.ObjKind.Plain, proto: vm.object_proto })
+    vm.objs.len() - 1
+}
+
+pub fn Vm.new_array(mut vm: bloodeman.Vm, move elems: Vec<bloodeman.Value>) -> u64 {
+    let aid = vm.arrays.len()
+    vm.arrays.push(move elems)
+    vm.objs.push(bloodeman.Obj { props: Vec.with_capacity(2), kind: bloodeman.ObjKind.Array(aid), proto: vm.object_proto })
+    vm.objs.len() - 1
+}
+
+pub fn Vm.new_empty_array(mut vm: bloodeman.Vm) -> u64 {
+    let elems: Vec<bloodeman.Value> = Vec.with_capacity(4)
+    vm.new_array(move elems)
+}
+
+pub fn Vm.new_native(mut vm: bloodeman.Vm, name: str) -> bloodeman.Value {
+    let id = vm.intern(name)
+    vm.objs.push(bloodeman.Obj { props: Vec.with_capacity(2), kind: bloodeman.ObjKind.Native(id), proto: vm.object_proto })
+    bloodeman.Value.Obj(vm.objs.len() - 1)
+}
+
+pub fn Vm.new_error(mut vm: bloodeman.Vm, name: str, msg: str) -> bloodeman.Value {
+    let mid = vm.intern(msg)
+    let oid = vm.objs.len()
+    let nid = vm.intern(name)
+    let kname = vm.intern("name")
+    let kmsg = vm.intern("message")
+    let props = Vec.with_capacity(2)
+    props.push((kname, bloodeman.Value.Str(nid)))
+    props.push((kmsg, bloodeman.Value.Str(mid)))
+    vm.objs.push(bloodeman.Obj { props: move props, kind: bloodeman.ObjKind.Error(mid), proto: vm.object_proto })
+    bloodeman.Value.Obj(oid)
+}
+
+pub fn Vm.type_error(mut vm: bloodeman.Vm, msg: str) -> bloodeman.JsError {
+    let v = vm.new_error("TypeError", msg)
+    vm.raise(v)
+}
+
+pub fn Vm.range_error(mut vm: bloodeman.Vm, msg: str) -> bloodeman.JsError {
+    let v = vm.new_error("RangeError", msg)
+    vm.raise(v)
+}
+
+pub fn Vm.reference_error(mut vm: bloodeman.Vm, msg: str) -> bloodeman.JsError {
+    let v = vm.new_error("ReferenceError", msg)
+    vm.raise(v)
+}
+
+/// Raise a JS value as an exception. The value is stored in `pending`.
+pub fn Vm.raise(mut vm: bloodeman.Vm, v: bloodeman.Value) -> bloodeman.JsError {
+    vm.pending = v
+    vm.has_pending = true
+    bloodeman.JsError { message: "" }
+}
+
+pub fn Vm.set_pending_message(mut vm: bloodeman.Vm, msg: str) {
+    if !vm.has_pending {
+        let e = vm.new_error("Error", msg)
+        vm.pending = e
+        vm.has_pending = true
+    }
+}
+
+pub fn Vm.take_pending(mut vm: bloodeman.Vm) -> bloodeman.Value {
+    let v = vm.pending
+    vm.pending = bloodeman.Value.Undefined
+    vm.has_pending = false
+    v
+}
+
+fn Vm.raise_from_pending(mut vm: bloodeman.Vm) -> bloodeman.JsError {
+    vm.has_pending = true
+    bloodeman.JsError { message: "" }
+}
+
+pub fn Vm.own_get(mut vm: bloodeman.Vm, oid: u64, key: u64) -> Option<bloodeman.Value> {
+    for i in 0..vm.objs[oid].props.len() {
+        if vm.objs[oid].props[i].0 == key {
+            return .Some(vm.objs[oid].props[i].1)
+        }
+    }
+    .None
+}
+
+pub fn Vm.own_set(mut vm: bloodeman.Vm, oid: u64, key: u64, v: bloodeman.Value) {
+    for i in 0..vm.objs[oid].props.len() {
+        if vm.objs[oid].props[i].0 == key {
+            vm.objs[oid].props[i].1 = v
+            return
+        }
+    }
+    vm.objs[oid].props.push((key, v))
+}
+
+pub fn Vm.own_delete(mut vm: bloodeman.Vm, oid: u64, key: u64) -> bool {
+    let found = false
+    let kept = Vec.with_capacity(vm.objs[oid].props.len())
+    for i in 0..vm.objs[oid].props.len() {
+        let pair = vm.objs[oid].props[i]
+        if pair.0 == key {
+            found = true
+        } else {
+            kept.push(pair)
+        }
+    }
+    if found {
+        vm.objs[oid].props = move kept
+    }
+    found
+}
+
+/// Create or fetch the `prototype` object of a function object.
+fn Vm.func_prototype(mut vm: bloodeman.Vm, oid: u64) -> u64 {
+    let kproto = vm.intern("prototype")
+    match vm.own_get(oid, kproto) {
+        .Some(v) => match v {
+            .Obj(pid) => pid
+            _ => {
+                let pid = vm.new_plain()
+                vm.own_set(oid, kproto, bloodeman.Value.Obj(pid))
+                let kctor = vm.intern("constructor")
+                vm.own_set(pid, kctor, bloodeman.Value.Obj(oid))
+                pid
+            }
+        }
+        .None => {
+            let pid = vm.new_plain()
+            vm.own_set(oid, kproto, bloodeman.Value.Obj(pid))
+            let kctor = vm.intern("constructor")
+            vm.own_set(pid, kctor, bloodeman.Value.Obj(oid))
+            pid
+        }
+    }
+}
+
+pub fn Vm.new_func(mut vm: bloodeman.Vm, fid: u64, env: u64, this: bloodeman.Value) -> bloodeman.Value {
+    let is_arrow = vm.funcs[fid].is_arrow
+    let fname = vm.funcs[fid].name
+    let mut_env = env
+    if !is_arrow && fname != bloodeman.NONE {
+        mut_env = vm.env_new(env)
+    }
+    vm.closures.push(bloodeman.Closure { def: fid, env: mut_env, this, is_arrow })
+    let cid = vm.closures.len() - 1
+    let oid = vm.objs.len()
+    vm.objs.push(bloodeman.Obj { props: Vec.with_capacity(2), kind: bloodeman.ObjKind.Func(cid), proto: vm.object_proto })
+    if !is_arrow && fname != bloodeman.NONE {
+        vm.env_declare(mut_env, fname, bloodeman.Value.Obj(oid))
+    }
+    bloodeman.Value.Obj(oid)
+}
+
+// ------------------------------------------------------------- properties ---
+
+fn str_has_method(k: str) -> bool {
+    let names = ["charAt", "charCodeAt", "codePointAt", "at", "indexOf", "lastIndexOf", "includes",
+        "startsWith", "endsWith", "slice", "substring", "substr", "toUpperCase", "toLowerCase",
+        "trim", "trimStart", "trimEnd", "split", "replace", "replaceAll", "repeat", "padStart",
+        "padEnd", "concat", "toString", "valueOf"]
+    for n in names {
+        if n == k { return true }
+    }
+    false
+}
+
+fn arr_has_method(k: str) -> bool {
+    let names = ["push", "pop", "shift", "unshift", "join", "slice", "splice", "indexOf",
+        "lastIndexOf", "includes", "forEach", "map", "filter", "reduce", "reduceRight", "find",
+        "findIndex", "findLast", "some", "every", "reverse", "concat", "sort", "flat", "at",
+        "fill", "toString"]
+    for n in names {
+        if n == k { return true }
+    }
+    false
+}
+
+pub fn Vm.get_prop(mut vm: bloodeman.Vm, target: bloodeman.Value, key: u64) -> bloodeman.Value fails { bloodeman.JsError } {
+    match target {
+        .Undefined => {
+            let kn = vm.strs[key].clone()
+            let msg = "Cannot read properties of undefined (reading '${kn}')"
+            fail vm.type_error(msg)
+        }
+        .Null => {
+            let kn = vm.strs[key].clone()
+            let msg = "Cannot read properties of null (reading '${kn}')"
+            fail vm.type_error(msg)
+        }
+        .Str(sid) => vm.get_str_prop(sid, key)
+        .Num(n) => vm.get_num_prop(n, key)
+        .Bool(b) => vm.get_bool_prop(b, key)
+        .Obj(oid) => vm.get_obj_prop(oid, key)?
+    }
+}
+
+fn Vm.get_str_prop(mut vm: bloodeman.Vm, sid: u64, key: u64) -> bloodeman.Value {
+    let k = vm.strs[key].clone()
+    let s = vm.strs[sid].clone()
+    if k == "length" {
+        return bloodeman.Value.Num(bloodeman.char_count(s).to_f64())
+    }
+    let idx = bloodeman.parse_index_id(k)
+    if idx != bloodeman.NONE {
+        let cs = bloodeman.chars_of(s)
+        if idx < cs.len() {
+            let ch = std.text.from_scalar(cs[idx])
+            return bloodeman.Value.Str(vm.intern(ch))
+        }
+        return bloodeman.Value.Undefined
+    }
+    if str_has_method(k) {
+        let nm = "str."
+        std.text.push(mut nm, k)
+        return vm.new_native(nm)
+    }
+    bloodeman.Value.Undefined
+}
+
+fn Vm.get_num_prop(mut vm: bloodeman.Vm, n: f64, key: u64) -> bloodeman.Value {
+    let k = vm.strs[key].clone()
+    if k == "toString" || k == "toFixed" || k == "valueOf" {
+        let nm = "num."
+        std.text.push(mut nm, k)
+        return vm.new_native(nm)
+    }
+    bloodeman.Value.Undefined
+}
+
+fn Vm.get_bool_prop(mut vm: bloodeman.Vm, b: bool, key: u64) -> bloodeman.Value {
+    let k = vm.strs[key].clone()
+    if k == "toString" || k == "valueOf" {
+        let nm = "bool."
+        std.text.push(mut nm, k)
+        return vm.new_native(nm)
+    }
+    bloodeman.Value.Undefined
+}
+
+fn Vm.get_obj_prop(mut vm: bloodeman.Vm, oid: u64, key: u64) -> bloodeman.Value fails { bloodeman.JsError } {
+    let k = vm.strs[key].clone()
+    match vm.objs[oid].kind {
+        .Array(aid) => {
+            if k == "length" {
+                return bloodeman.Value.Num(vm.arrays[aid].len().to_f64())
+            }
+            let idx = bloodeman.parse_index_id(k)
+            if idx != bloodeman.NONE {
+                if idx < vm.arrays[aid].len() {
+                    return vm.arrays[aid][idx]
+                }
+                return bloodeman.Value.Undefined
+            }
+            match vm.own_get(oid, key) {
+                .Some(v) => return v
+                .None => {}
+            }
+            if arr_has_method(k) {
+                let nm = "arr."
+                std.text.push(mut nm, k)
+                return vm.new_native(nm)
+            }
+        }
+        .Func(cid) => {
+            if k == "prototype" {
+                let pid = vm.func_prototype(oid)
+                return bloodeman.Value.Obj(pid)
+            }
+            if k == "name" {
+                let nid = vm.funcs[vm.closures[cid].def].name
+                if nid != bloodeman.NONE { return bloodeman.Value.Str(nid) }
+                return bloodeman.Value.Str(vm.intern(""))
+            }
+            if k == "length" {
+                let np = vm.funcs[vm.closures[cid].def].params.len()
+                return bloodeman.Value.Num(np.to_f64())
+            }
+            match vm.own_get(oid, key) {
+                .Some(v) => return v
+                .None => {}
+            }
+            if k == "call" || k == "apply" {
+                let nm = "fn."
+                std.text.push(mut nm, k)
+                return vm.new_native(nm)
+            }
+        }
+        .Native(nid) => {
+            let nm_self = vm.strs[nid].clone()
+            match vm.own_get(oid, key) {
+                .Some(v) => return v
+                .None => {}
+            }
+            if k == "call" || k == "apply" {
+                let nm = "fn."
+                std.text.push(mut nm, k)
+                return vm.new_native(nm)
+            }
+            if k == "name" {
+                return bloodeman.Value.Str(vm.intern(nm_self))
+            }
+        }
+        .Plain => {
+            match vm.own_get(oid, key) {
+                .Some(v) => return v
+                .None => {}
+            }
+        }
+        .Error(_) => {
+            match vm.own_get(oid, key) {
+                .Some(v) => return v
+                .None => {}
+            }
+        }
+    }
+    let mut_p = vm.objs[oid].proto
+    loop {
+        if mut_p == bloodeman.NONE { break }
+        match vm.own_get(mut_p, key) {
+            .Some(v) => return v
+            .None => {}
+        }
+        mut_p = vm.objs[mut_p].proto
+    }
+    if k == "toString" { return vm.new_native("obj.toString") }
+    if k == "hasOwnProperty" { return vm.new_native("obj.hasOwnProperty") }
+    if k == "valueOf" { return vm.new_native("obj.valueOf") }
+    bloodeman.Value.Undefined
+}
+
+pub fn Vm.set_prop(mut vm: bloodeman.Vm, target: bloodeman.Value, key: u64, v: bloodeman.Value) fails { bloodeman.JsError } {
+    match target {
+        .Obj(oid) => {
+            match vm.objs[oid].kind {
+                .Array(aid) => {
+                    let k = vm.strs[key].clone()
+                    if k == "length" {
+                        let n = vm.to_num(v)
+                        if std.f64.is_nan(n) || n < 0.0 || n != std.f64.floor(n) {
+                            fail vm.range_error("Invalid array length")
+                        }
+                        let want = n.to_u64()
+                        loop {
+                            if vm.arrays[aid].len() >= want { break }
+                            vm.arrays[aid].push(bloodeman.Value.Undefined)
+                        }
+                        loop {
+                            if vm.arrays[aid].len() <= want { break }
+                            let _ = vm.arrays[aid].pop() ?? bloodeman.Value.Undefined
+                        }
+                        return
+                    }
+                    let idx = bloodeman.parse_index_id(k)
+                    if idx != bloodeman.NONE {
+                        loop {
+                            if vm.arrays[aid].len() > idx { break }
+                            vm.arrays[aid].push(bloodeman.Value.Undefined)
+                        }
+                        vm.arrays[aid][idx] = v
+                        return
+                    }
+                    vm.own_set(oid, key, v)
+                    return
+                }
+                _ => {
+                    vm.own_set(oid, key, v)
+                    return
+                }
+            }
+        }
+        .Undefined => {
+            let kn = vm.strs[key].clone()
+            let msg = "Cannot set properties of undefined (setting '${kn}')"
+            fail vm.type_error(msg)
+        }
+        .Null => {
+            let kn = vm.strs[key].clone()
+            let msg = "Cannot set properties of null (setting '${kn}')"
+            fail vm.type_error(msg)
+        }
+        _ => {}
+    }
+}
+
+// ----------------------------------------------------------- environments ---
+
+pub fn Vm.env_new(mut vm: bloodeman.Vm, parent: u64) -> u64 {
+    vm.envs.push(bloodeman.Env { parent, vars: Vec.with_capacity(8) })
+    vm.envs.len() - 1
+}
+
+pub fn Vm.env_contains(mut vm: bloodeman.Vm, env: u64, id: u64) -> bool {
+    for i in 0..vm.envs[env].vars.len() {
+        if vm.envs[env].vars[i].0 == id { return true }
+    }
+    false
+}
+
+pub fn Vm.env_declare(mut vm: bloodeman.Vm, env: u64, id: u64, v: bloodeman.Value) {
+    for i in 0..vm.envs[env].vars.len() {
+        if vm.envs[env].vars[i].0 == id {
+            vm.envs[env].vars[i].1 = v
+            return
+        }
+    }
+    vm.envs[env].vars.push((id, v))
+    if env == vm.global_env {
+        vm.own_set(vm.globals, id, v)
+    }
+}
+
+pub fn Vm.env_get(mut vm: bloodeman.Vm, env: u64, id: u64) -> Option<bloodeman.Value> {
+    let cur = env
+    loop {
+        if cur == bloodeman.NONE { break }
+        for i in 0..vm.envs[cur].vars.len() {
+            if vm.envs[cur].vars[i].0 == id {
+                return .Some(vm.envs[cur].vars[i].1)
+            }
+        }
+        cur = vm.envs[cur].parent
+    }
+    .None
+}
+
+pub fn Vm.env_assign(mut vm: bloodeman.Vm, env: u64, id: u64, v: bloodeman.Value) -> bool {
+    let cur = env
+    loop {
+        if cur == bloodeman.NONE { break }
+        for i in 0..vm.envs[cur].vars.len() {
+            if vm.envs[cur].vars[i].0 == id {
+                vm.envs[cur].vars[i].1 = v
+                return true
+            }
+        }
+        cur = vm.envs[cur].parent
+    }
+    false
+}
+
+pub fn Vm.lookup_ident(mut vm: bloodeman.Vm, env: u64, id: u64) -> bloodeman.Value fails { bloodeman.JsError } {
+    match vm.env_get(env, id) {
+        .Some(v) => return v
+        .None => {}
+    }
+    match vm.own_get(vm.globals, id) {
+        .Some(v) => return v
+        .None => {}
+    }
+    let name = vm.strs[id].clone()
+    let msg = "${name} is not defined"
+    fail vm.reference_error(msg)
+}
+
+// ------------------------------------------------------------- operators ---
+
+pub fn Vm.strict_eq(vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bool {
+    let _ = vm
+    match a {
+        .Undefined => match b { .Undefined => true, _ => false }
+        .Null => match b { .Null => true, _ => false }
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false }
+        .Num(x) => match b { .Num(y) => x == y, _ => false }
+        .Str(x) => match b { .Str(y) => x == y, _ => false }
+        .Obj(x) => match b { .Obj(y) => x == y, _ => false }
+    }
+}
+
+pub fn Vm.loose_eq(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bool {
+    match a {
+        .Undefined => match b { .Null => true, .Undefined => true, _ => false }
+        .Null => match b { .Undefined => true, .Null => true, _ => false }
+        _ => {}
+    }
+    match b {
+        .Undefined => return is_nullish(a)
+        .Null => return is_nullish(a)
+        _ => {}
+    }
+    let a_obj = match a { .Obj(_) => true, _ => false }
+    let b_obj = match b { .Obj(_) => true, _ => false }
+    if a_obj && b_obj {
+        return vm.strict_eq(a, b)
+    }
+    if a_obj {
+        let sid = vm.to_str_id(a)
+        return vm.loose_eq(bloodeman.Value.Str(sid), b)
+    }
+    if b_obj {
+        let sid = vm.to_str_id(b)
+        return vm.loose_eq(a, bloodeman.Value.Str(sid))
+    }
+    let a_str = match a { .Str(_) => true, _ => false }
+    let b_str = match b { .Str(_) => true, _ => false }
+    if a_str && b_str {
+        return vm.strict_eq(a, b)
+    }
+    let na = vm.to_num(a)
+    let nb = vm.to_num(b)
+    na == nb
+}
+
+pub fn Vm.instanceof(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bloodeman.Value fails { bloodeman.JsError } {
+    match b {
+        .Obj(oid) => {
+            match vm.objs[oid].kind {
+                .Func(_) => {
+                    let proto = vm.func_prototype(oid)
+                    match a {
+                        .Obj(aoid) => {
+                            let mut_p = vm.objs[aoid].proto
+                            loop {
+                                if mut_p == bloodeman.NONE { break }
+                                if mut_p == proto { return bloodeman.Value.Bool(true) }
+                                mut_p = vm.objs[mut_p].proto
+                            }
+                            bloodeman.Value.Bool(false)
+                        }
+                        _ => bloodeman.Value.Bool(false)
+                    }
+                }
+                _ => {
+                    fail vm.type_error("Right-hand side of 'instanceof' is not callable")
+                }
+            }
+        }
+        _ => fail vm.type_error("Right-hand side of 'instanceof' is not an object"),
+    }
+}
+
+pub fn Vm.apply_binary(mut vm: bloodeman.Vm, op: bloodeman.BinOp, a: bloodeman.Value, b: bloodeman.Value) -> bloodeman.Value fails { bloodeman.JsError } {
+    match op {
+        .Add => {
+            let ap = vm.to_primitive(a)
+            let bp = vm.to_primitive(b)
+            match ap {
+                .Str(_) => return vm.concat_values(ap, bp)
+                _ => {}
+            }
+            match bp {
+                .Str(_) => return vm.concat_values(ap, bp)
+                _ => {}
+            }
+            bloodeman.Value.Num(vm.to_num(ap) + vm.to_num(bp))
+        }
+        .Sub => bloodeman.Value.Num(vm.to_num(a) - vm.to_num(b))
+        .Mul => bloodeman.Value.Num(vm.to_num(a) * vm.to_num(b))
+        .Div => bloodeman.Value.Num(vm.to_num(a) / vm.to_num(b))
+        .Mod => bloodeman.Value.Num(vm.to_num(a) % vm.to_num(b))
+        .Pow => bloodeman.Value.Num(std.f64.pow(vm.to_num(a), vm.to_num(b)))
+        .Eq => bloodeman.Value.Bool(vm.loose_eq(a, b))
+        .Neq => bloodeman.Value.Bool(!vm.loose_eq(a, b))
+        .StrictEq => bloodeman.Value.Bool(vm.strict_eq(a, b))
+        .StrictNeq => bloodeman.Value.Bool(!vm.strict_eq(a, b))
+        .Lt => bloodeman.Value.Bool(vm.rel_lt(a, b))
+        .Le => bloodeman.Value.Bool(vm.rel_le(a, b))
+        .Gt => bloodeman.Value.Bool(vm.rel_gt(a, b))
+        .Ge => bloodeman.Value.Bool(vm.rel_ge(a, b))
+        .BitAnd => bloodeman.Value.Num(i32_to_f64(to_i32(vm.to_num(a)) & to_i32(vm.to_num(b))))
+        .BitOr => bloodeman.Value.Num(i32_to_f64(to_i32(vm.to_num(a)) | to_i32(vm.to_num(b))))
+        .BitXor => bloodeman.Value.Num(i32_to_f64(to_i32(vm.to_num(a)) ^ to_i32(vm.to_num(b))))
+        .Shl => {
+            let x = to_i32(vm.to_num(a))
+            let s = to_i32(vm.to_num(b)) & 31
+            bloodeman.Value.Num(wrap_i32(x << s).to_f64())
+        }
+        .Shr => {
+            let x = to_i32(vm.to_num(a))
+            let s = to_i32(vm.to_num(b)) & 31
+            bloodeman.Value.Num((x >> s).to_f64())
+        }
+        .UShr => {
+            let x = to_i32(vm.to_num(a)) & 4294967295
+            let s = to_i32(vm.to_num(b)) & 31
+            bloodeman.Value.Num((x >> s).to_f64())
+        }
+        .In => {
+            let key = vm.to_prop_key(a)
+            match b {
+                .Obj(oid) => bloodeman.Value.Bool(vm.has_prop(oid, key)),
+                _ => fail vm.type_error("Cannot use 'in' operator to search for a key in a non-object"),
+            }
+        }
+        .Instanceof => vm.instanceof(a, b)?
+        .And => {
+            if vm.to_bool(a) { b } else { a }
+        }
+        .Or => {
+            if vm.to_bool(a) { a } else { b }
+        }
+        .Nullish => {
+            if is_nullish(a) { b } else { a }
+        }
+    }
+}
+
+fn Vm.concat_values(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bloodeman.Value {
+    let aid = vm.to_str_id(a)
+    let bid = vm.to_str_id(b)
+    let s = vm.strs[aid].clone()
+    let t = vm.strs[bid].clone()
+    std.text.push(mut s, t)
+    bloodeman.Value.Str(vm.intern(s))
+}
+
+/// Numeric or string comparison; returns -1, 0 or 1 (NaN yields an unordered
+/// result handled by callers via `compare_ordered`).
+fn Vm.compare(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> i64 {
+    match a {
+        .Str(x) => match b {
+            .Str(y) => {
+                let sx = vm.strs[x].clone()
+                let sy = vm.strs[y].clone()
+                let r = std.text.cmp(sx, sy)
+                if r is .Less { return -1 }
+                if r is .Equal { return 0 }
+                return 1
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    let na = vm.to_num(a)
+    let nb = vm.to_num(b)
+    if std.f64.is_nan(na) || std.f64.is_nan(nb) { return -2 }
+    if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+fn Vm.rel_lt(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bool {
+    match a {
+        .Str(x) => match b {
+            .Str(y) => {
+                let sx = vm.strs[x].clone()
+                let sy = vm.strs[y].clone()
+                std.text.cmp(sx, sy) is .Less
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    vm.to_num(a) < vm.to_num(b)
+}
+
+fn Vm.rel_le(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bool {
+    match a {
+        .Str(x) => match b {
+            .Str(y) => {
+                let sx = vm.strs[x].clone()
+                let sy = vm.strs[y].clone()
+                let r = std.text.cmp(sx, sy)
+                r is .Less || r is .Equal
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    vm.to_num(a) <= vm.to_num(b)
+}
+
+fn Vm.rel_gt(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bool {
+    vm.rel_lt(b, a)
+}
+
+fn Vm.rel_ge(mut vm: bloodeman.Vm, a: bloodeman.Value, b: bloodeman.Value) -> bool {
+    vm.rel_le(b, a)
+}
+
+fn Vm.has_prop(mut vm: bloodeman.Vm, oid: u64, key: u64) -> bool {
+    match vm.objs[oid].kind {
+        .Array(aid) => {
+            let k = vm.strs[key].clone()
+            if k == "length" { return true }
+            let idx = bloodeman.parse_index_id(k)
+            if idx != bloodeman.NONE && idx < vm.arrays[aid].len() { return true }
+        }
+        _ => {}
+    }
+    match vm.own_get(oid, key) {
+        .Some(_) => return true
+        .None => {}
+    }
+    let mut_p = vm.objs[oid].proto
+    loop {
+        if mut_p == bloodeman.NONE { break }
+        match vm.own_get(mut_p, key) {
+            .Some(_) => return true
+            .None => {}
+        }
+        mut_p = vm.objs[mut_p].proto
+    }
+    false
+}
+
+pub fn Vm.apply_compound(mut vm: bloodeman.Vm, op: bloodeman.AssignOp, old: bloodeman.Value, rhs: bloodeman.Value) -> bloodeman.Value fails { bloodeman.JsError } {
+    match op {
+        .Assign => rhs
+        .Add => vm.apply_binary(.Add, old, rhs)?
+        .Sub => vm.apply_binary(.Sub, old, rhs)?
+        .Mul => vm.apply_binary(.Mul, old, rhs)?
+        .Div => vm.apply_binary(.Div, old, rhs)?
+        .Mod => vm.apply_binary(.Mod, old, rhs)?
+        .Pow => vm.apply_binary(.Pow, old, rhs)?
+        .And => if vm.to_bool(old) { rhs } else { old }
+        .Or => if vm.to_bool(old) { old } else { rhs }
+        .Nullish => if is_nullish(old) { rhs } else { old }
+        .BitAnd => vm.apply_binary(.BitAnd, old, rhs)?
+        .BitOr => vm.apply_binary(.BitOr, old, rhs)?
+        .BitXor => vm.apply_binary(.BitXor, old, rhs)?
+        .Shl => vm.apply_binary(.Shl, old, rhs)?
+        .Shr => vm.apply_binary(.Shr, old, rhs)?
+        .UShr => vm.apply_binary(.UShr, old, rhs)?
+    }
+}
+
+// ------------------------------------------------------------ inspection ---
+
+pub fn Vm.typeof_id(mut vm: bloodeman.Vm, v: bloodeman.Value) -> u64 {
+    match v {
+        .Undefined => vm.intern("undefined")
+        .Null => vm.intern("object")
+        .Bool(_) => vm.intern("boolean")
+        .Num(_) => vm.intern("number")
+        .Str(_) => vm.intern("string")
+        .Obj(oid) => {
+            match vm.objs[oid].kind {
+                .Func(_) => vm.intern("function")
+                .Native(_) => vm.intern("function")
+                _ => vm.intern("object")
+            }
+        }
+    }
+}
+
+fn Vm.inspect_raw(mut vm: bloodeman.Vm, v: bloodeman.Value, depth: u64) -> str {
+    match v {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(n) => format_num(n)
+        .Str(id) => {
+            let s = vm.strs[id].clone()
+            let out = "'"
+            for c: u32 in s.chars() {
+                if c == 39 { std.text.push(mut out, "\\'") }
+                else if c == 92 { std.text.push(mut out, "\\\\") }
+                else { std.text.push_scalar(mut out, c) }
+            }
+            std.text.push(mut out, "'")
+            out
+        }
+        .Obj(oid) => vm.inspect_obj(oid, depth)
+    }
+}
+
+fn Vm.inspect_obj(mut vm: bloodeman.Vm, oid: u64, depth: u64) -> str {
+    if depth > 4 { return "[Object]" }
+    match vm.objs[oid].kind {
+        .Array(aid) => {
+            let out = "["
+            let n = vm.arrays[aid].len()
+            if n > 0 {
+                std.text.push(mut out, " ")
+                for i in 0..n {
+                    if i > 0 { std.text.push(mut out, ", ") }
+                    let ev = vm.arrays[aid][i]
+                    let s = vm.inspect_raw(ev, depth + 1)
+                    std.text.push(mut out, s)
+                }
+                std.text.push(mut out, " ")
+            }
+            std.text.push(mut out, "]")
+            out
+        }
+        .Error(mid) => {
+            let msg = vm.strs[mid].clone()
+            let kname = vm.intern("name")
+            let nm = match vm.own_get(oid, kname) {
+                .Some(bloodeman.Value.Str(id)) => vm.strs[id].clone()
+                _ => "Error".clone()
+            }
+            if msg.len() == 0 { nm } else { "${nm}: ${msg}" }
+        }
+        .Func(cid) => {
+            let nid = vm.funcs[vm.closures[cid].def].name
+            if nid != bloodeman.NONE {
+                let n = vm.strs[nid].clone()
+                "[Function: ${n}]"
+            } else {
+                "[Function (anonymous)]"
+            }
+        }
+        .Native(nid) => {
+            let n = vm.strs[nid].clone()
+            "[Function: ${n}]"
+        }
+        .Plain => {
+            let out = "{"
+            let n = vm.objs[oid].props.len()
+            if n > 0 {
+                std.text.push(mut out, " ")
+                for i in 0..n {
+                    if i > 0 { std.text.push(mut out, ", ") }
+                    let key = vm.objs[oid].props[i].0
+                    let ks = vm.strs[key].clone()
+                    let val = vm.objs[oid].props[i].1
+                    std.text.push(mut out, ks)
+                    std.text.push(mut out, ": ")
+                    let s = vm.inspect_raw(val, depth + 1)
+                    std.text.push(mut out, s)
+                }
+                std.text.push(mut out, " ")
+            }
+            std.text.push(mut out, "}")
+            out
+        }
+    }
+}
+
+/// Human-readable value used by console.log and uncaught error output.
+pub fn Vm.display(mut vm: bloodeman.Vm, v: bloodeman.Value) -> str {
+    match v {
+        .Str(id) => vm.strs[id].clone()
+        _ => vm.inspect_raw(v, 0)
+    }
+}
+
+// ------------------------------------------------------------ evaluation ---
+
+pub fn Vm.eval_args(mut vm: bloodeman.Vm, list_id: u64, env: u64, this: bloodeman.Value) -> Vec<bloodeman.Value> fails { bloodeman.JsError } {
+    let n = vm.lists[list_id].len()
+    let out = Vec.with_capacity(n)
+    for i in 0..n {
+        let e = vm.lists[list_id][i]
+        let v = vm.eval_expr(e, env, this)?
+        out.push(v)
+    }
+    out
+}
+
+pub fn Vm.eval_expr(mut vm: bloodeman.Vm, eid: u64, env: u64, this: bloodeman.Value) -> bloodeman.Value fails { bloodeman.JsError } {
+    let e = vm.exprs[eid]
+    match e.kind {
+        .Num(n) => bloodeman.Value.Num(n)
+        .Str(id) => bloodeman.Value.Str(id)
+        .Bool(b) => bloodeman.Value.Bool(b)
+        .Null => bloodeman.Value.Null
+        .Ident(id) => vm.lookup_ident(env, id)?
+        .This => this
+        .Array(list) => {
+            let n = vm.lists[list].len()
+            let elems = Vec.with_capacity(n)
+            for i in 0..n {
+                let item = vm.lists[list][i]
+                let v = vm.eval_expr(item, env, this)?
+                elems.push(v)
+            }
+            let oid = vm.new_array(move elems)
+            bloodeman.Value.Obj(oid)
+        }
+        .Object(list) => {
+            let oid = vm.new_plain()
+            let n = vm.lists[list].len()
+            let mut_i: u64 = 0
+            loop {
+                if mut_i >= n { break }
+                let key_e = vm.lists[list][mut_i]
+                let val_e = vm.lists[list][mut_i + 1]
+                let kid: u64 = match vm.exprs[key_e].kind {
+                    .Str(id) => id
+                    _ => {
+                        let kv = vm.eval_expr(key_e, env, this)?
+                        vm.to_prop_key(kv)
+                    }
+                }
+                let val = vm.eval_expr(val_e, env, this)?
+                vm.own_set(oid, kid, val)
+                mut_i += 2
+            }
+            bloodeman.Value.Obj(oid)
+        }
+        .Func(fid) => vm.new_func(fid, env, this)
+        .Template(list) => {
+            let out = ""
+            let n = vm.lists[list].len()
+            for i in 0..n {
+                let pe = vm.lists[list][i]
+                let pv = vm.eval_expr(pe, env, this)?
+                let sid = vm.to_str_id(pv)
+                let piece = vm.strs[sid].clone()
+                std.text.push(mut out, piece)
+            }
+            let id = vm.intern(out)
+            bloodeman.Value.Str(id)
+        }
+        .Member(obj_e, prop, computed) => {
+            let base = vm.eval_expr(obj_e, env, this)?
+            let key: u64 = if computed {
+                let kv = vm.eval_expr(prop, env, this)?
+                vm.to_prop_key(kv)
+            } else {
+                prop
+            }
+            vm.get_prop(base, key)?
+        }
+        .Call(callee_e, args_list) => {
+            let mut_this = bloodeman.Value.Undefined
+            let mut_fn = bloodeman.Value.Undefined
+            let ce = vm.exprs[callee_e]
+            match ce.kind {
+                .Member(obj_e, prop, computed) => {
+                    let base = vm.eval_expr(obj_e, env, this)?
+                    let key: u64 = if computed {
+                        let kv = vm.eval_expr(prop, env, this)?
+                        vm.to_prop_key(kv)
+                    } else {
+                        prop
+                    }
+                    mut_this = base
+                    mut_fn = vm.get_prop(base, key)?
+                }
+                _ => {
+                    mut_fn = vm.eval_expr(callee_e, env, this)?
+                }
+            }
+            let args = vm.eval_args(args_list, env, this)?
+            vm.call_value(mut_fn, mut_this, args)?
+        }
+        .New(callee_e, args_list) => {
+            let callee = vm.eval_expr(callee_e, env, this)?
+            let args = vm.eval_args(args_list, env, this)?
+            vm.construct(callee, args)?
+        }
+        .Unary(op, operand) => vm.eval_unary(op, operand, env, this)?
+        .Binary(op, l, r) => {
+            match op {
+                .And => {
+                    let lv = vm.eval_expr(l, env, this)?
+                    if !vm.to_bool(lv) { return lv }
+                    return vm.eval_expr(r, env, this)?
+                }
+                .Or => {
+                    let lv = vm.eval_expr(l, env, this)?
+                    if vm.to_bool(lv) { return lv }
+                    return vm.eval_expr(r, env, this)?
+                }
+                .Nullish => {
+                    let lv = vm.eval_expr(l, env, this)?
+                    if !is_nullish(lv) { return lv }
+                    return vm.eval_expr(r, env, this)?
+                }
+                _ => {}
+            }
+            let lv = vm.eval_expr(l, env, this)?
+            let rv = vm.eval_expr(r, env, this)?
+            vm.apply_binary(op, lv, rv)?
+        }
+        .Assign(op, target, val_e) => vm.eval_assign(op, target, val_e, env, this)?
+        .Cond(c, t, f) => {
+            let cv = vm.eval_expr(c, env, this)?
+            if vm.to_bool(cv) {
+                vm.eval_expr(t, env, this)?
+            } else {
+                vm.eval_expr(f, env, this)?
+            }
+        }
+        .Update(inc, prefix, target) => vm.eval_update(inc, prefix, target, env, this)?
+        .Seq(list) => {
+            let n = vm.lists[list].len()
+            let last = bloodeman.Value.Undefined
+            for i in 0..n {
+                let pe = vm.lists[list][i]
+                last = vm.eval_expr(pe, env, this)?
+            }
+            last
+        }
+    }
+}
+
+fn Vm.eval_unary(mut vm: bloodeman.Vm, op: bloodeman.UnOp, operand: u64, env: u64, this: bloodeman.Value) -> bloodeman.Value fails { bloodeman.JsError } {
+    if op is .Delete {
+        let oe = vm.exprs[operand]
+        match oe.kind {
+            .Member(obj_e, prop, computed) => {
+                let base = vm.eval_expr(obj_e, env, this)?
+                let key: u64 = if computed {
+                    let kv = vm.eval_expr(prop, env, this)?
+                    vm.to_prop_key(kv)
+                } else {
+                    prop
+                }
+                match base {
+                    .Obj(oid) => {
+                        match vm.objs[oid].kind {
+                            .Array(aid) => {
+                                let k = vm.strs[key].clone()
+                                let idx = bloodeman.parse_index_id(k)
+                                if idx != bloodeman.NONE && idx < vm.arrays[aid].len() {
+                                    vm.arrays[aid][idx] = bloodeman.Value.Undefined
+                                    return bloodeman.Value.Bool(true)
+                                }
+                            }
+                            _ => {}
+                        }
+                        let _ = vm.own_delete(oid, key)
+                        return bloodeman.Value.Bool(true)
+                    }
+                    _ => return bloodeman.Value.Bool(true)
+                }
+            }
+            _ => return bloodeman.Value.Bool(false)
+        }
+    }
+    let v = vm.eval_expr(operand, env, this)?
+    match op {
+        .Neg => bloodeman.Value.Num(0.0 - vm.to_num(v))
+        .Pos => bloodeman.Value.Num(vm.to_num(v))
+        .Not => bloodeman.Value.Bool(!vm.to_bool(v))
+        .BitNot => {
+            let x = to_i32(vm.to_num(v))
+            bloodeman.Value.Num(i32_to_f64(0 - x - 1))
+        }
+        .Typeof => {
+            let id = vm.typeof_id(v)
+            bloodeman.Value.Str(id)
+        }
+        .Void => bloodeman.Value.Undefined
+        .Delete => bloodeman.Value.Bool(false)
+    }
+}
+
+fn Vm.eval_assign(mut vm: bloodeman.Vm, op: bloodeman.AssignOp, target: u64, val_e: u64, env: u64, this: bloodeman.Value) -> bloodeman.Value fails { bloodeman.JsError } {
+    let te = vm.exprs[target]
+    match te.kind {
+        .Ident(id) => {
+            let newv = if op is .Assign {
+                vm.eval_expr(val_e, env, this)?
+            } else {
+                let old = vm.lookup_ident(env, id)?
+                let rhs = vm.eval_expr(val_e, env, this)?
+                vm.apply_compound(op, old, rhs)?
+            }
+            if !vm.env_assign(env, id, newv) {
+                vm.own_set(vm.globals, id, newv)
+            }
+            newv
+        }
+        .Member(obj_e, prop, computed) => {
+            let base = vm.eval_expr(obj_e, env, this)?
+            let key: u64 = if computed {
+                let kv = vm.eval_expr(prop, env, this)?
+                vm.to_prop_key(kv)
+            } else {
+                prop
+            }
+            let newv = if op is .Assign {
+                vm.eval_expr(val_e, env, this)?
+            } else {
+                let old = vm.get_prop(base, key)?
+                let rhs = vm.eval_expr(val_e, env, this)?
+                vm.apply_compound(op, old, rhs)?
+            }
+            vm.set_prop(base, key, newv)?
+            newv
+        }
+        _ => fail vm.type_error("invalid assignment target"),
+    }
+}
+
+fn Vm.eval_update(mut vm: bloodeman.Vm, inc: bool, prefix: bool, target: u64, env: u64, this: bloodeman.Value) -> bloodeman.Value fails { bloodeman.JsError } {
+    let te = vm.exprs[target]
+    match te.kind {
+        .Ident(id) => {
+            let oldv = vm.lookup_ident(env, id)?
+            let oldn = vm.to_num(oldv)
+            let newn = if inc { oldn + 1.0 } else { oldn - 1.0 }
+            let newv = bloodeman.Value.Num(newn)
+            if !vm.env_assign(env, id, newv) {
+                vm.own_set(vm.globals, id, newv)
+            }
+            if prefix { bloodeman.Value.Num(newn) } else { bloodeman.Value.Num(oldn) }
+        }
+        .Member(obj_e, prop, computed) => {
+            let base = vm.eval_expr(obj_e, env, this)?
+            let key: u64 = if computed {
+                let kv = vm.eval_expr(prop, env, this)?
+                vm.to_prop_key(kv)
+            } else {
+                prop
+            }
+            let oldv = vm.get_prop(base, key)?
+            let oldn = vm.to_num(oldv)
+            let newn = if inc { oldn + 1.0 } else { oldn - 1.0 }
+            vm.set_prop(base, key, bloodeman.Value.Num(newn))?
+            if prefix { bloodeman.Value.Num(newn) } else { bloodeman.Value.Num(oldn) }
+        }
+        _ => fail vm.type_error("invalid update target"),
+    }
+}
+
+pub fn Vm.exec_block(mut vm: bloodeman.Vm, list_id: u64, env: u64, this: bloodeman.Value) -> bloodeman.Flow fails { bloodeman.JsError } {
+    let n = vm.lists[list_id].len()
+    // Hoist function declarations and pre-declare `var` names.
+    for i in 0..n {
+        let sid = vm.lists[list_id][i]
+        let s = vm.stmts[sid]
+        match s.kind {
+            .FuncDecl(fid) => {
+                let fv = vm.new_func(fid, env, this)
+                let name = vm.funcs[fid].name
+                if name != bloodeman.NONE {
+                    vm.env_declare(env, name, fv)
+                }
+            }
+            .VarDecl(kind, decls) => {
+                if kind == 0 {
+                    let dn = vm.lists[decls].len()
+                    let mut_i: u64 = 0
+                    loop {
+                        if mut_i >= dn { break }
+                        let name = vm.lists[decls][mut_i]
+                        if !vm.env_contains(env, name) {
+                            vm.env_declare(env, name, bloodeman.Value.Undefined)
+                        }
+                        mut_i += 2
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..n {
+        let sid = vm.lists[list_id][i]
+        let s = vm.stmts[sid]
+        match s.kind {
+            .FuncDecl(_) => {}
+            _ => {
+                let f = vm.exec_stmt(sid, env, this)?
+                match f {
+                    .Normal => {}
+                    _ => return f
+                }
+            }
+        }
+    }
+    bloodeman.Flow.Normal
+}
+
+pub fn Vm.exec_stmt(mut vm: bloodeman.Vm, sid: u64, env: u64, this: bloodeman.Value) -> bloodeman.Flow fails { bloodeman.JsError } {
+    let s = vm.stmts[sid]
+    match s.kind {
+        .Empty => bloodeman.Flow.Normal
+        .Expr(e) => {
+            let _ = vm.eval_expr(e, env, this)?
+            bloodeman.Flow.Normal
+        }
+        .Block(list) => vm.exec_block(list, env, this)?
+        .VarDecl(kind, decls) => {
+            let n = vm.lists[decls].len()
+            let mut_i: u64 = 0
+            loop {
+                if mut_i >= n { break }
+                let name = vm.lists[decls][mut_i]
+                let init = vm.lists[decls][mut_i + 1]
+                let v: bloodeman.Value = if init != bloodeman.NONE {
+                    vm.eval_expr(init, env, this)?
+                } else if kind == 0 {
+                    match vm.env_get(env, name) {
+                        .Some(old) => old
+                        .None => bloodeman.Value.Undefined
+                    }
+                } else {
+                    bloodeman.Value.Undefined
+                }
+                vm.env_declare(env, name, v)
+                mut_i += 2
+            }
+            bloodeman.Flow.Normal
+        }
+        .FuncDecl(fid) => {
+            let fv = vm.new_func(fid, env, this)
+            let name = vm.funcs[fid].name
+            if name != bloodeman.NONE {
+                vm.env_declare(env, name, fv)
+            }
+            bloodeman.Flow.Normal
+        }
+        .If(cond, cons, alt) => {
+            let cv = vm.eval_expr(cond, env, this)?
+            if vm.to_bool(cv) {
+                vm.exec_stmt(cons, env, this)?
+            } else if alt != bloodeman.NONE {
+                vm.exec_stmt(alt, env, this)?
+            } else {
+                bloodeman.Flow.Normal
+            }
+        }
+        .While(cond, body) => {
+            loop {
+                let cv = vm.eval_expr(cond, env, this)?
+                if !vm.to_bool(cv) { break }
+                let f = vm.exec_stmt(body, env, this)?
+                match f {
+                    .Break => { break }
+                    .Return(v) => { return .Return(v) }
+                    _ => {}
+                }
+            }
+            bloodeman.Flow.Normal
+        }
+        .DoWhile(body, cond) => {
+            loop {
+                let f = vm.exec_stmt(body, env, this)?
+                match f {
+                    .Break => { break }
+                    .Return(v) => { return .Return(v) }
+                    _ => {}
+                }
+                let cv = vm.eval_expr(cond, env, this)?
+                if !vm.to_bool(cv) { break }
+            }
+            bloodeman.Flow.Normal
+        }
+        .For(init, cond, update, body) => {
+            if init != bloodeman.NONE {
+                let f = vm.exec_stmt(init, env, this)?
+                match f {
+                    .Return(v) => { return .Return(v) }
+                    _ => {}
+                }
+            }
+            loop {
+                if cond != bloodeman.NONE {
+                    let cv = vm.eval_expr(cond, env, this)?
+                    if !vm.to_bool(cv) { break }
+                }
+                let f = vm.exec_stmt(body, env, this)?
+                match f {
+                    .Break => { break }
+                    .Return(v) => { return .Return(v) }
+                    _ => {}
+                }
+                if update != bloodeman.NONE {
+                    let _ = vm.eval_expr(update, env, this)?
+                }
+            }
+            bloodeman.Flow.Normal
+        }
+        .ForEach(is_of, name, iter_e, body) => vm.exec_foreach(is_of, name, iter_e, body, env, this)?
+        .Return(e) => {
+            let v: bloodeman.Value = if e != bloodeman.NONE {
+                vm.eval_expr(e, env, this)?
+            } else {
+                bloodeman.Value.Undefined
+            }
+            bloodeman.Flow.Return(v)
+        }
+        .Break => bloodeman.Flow.Break
+        .Continue => bloodeman.Flow.Continue
+        .Throw(e) => {
+            let v = vm.eval_expr(e, env, this)?
+            fail vm.raise(v)
+        }
+        .Try(tb, cp, cb, fb) => vm.exec_try(tb, cp, cb, fb, env, this)?
+        .Switch(disc, cases) => vm.exec_switch(disc, cases, env, this)?
+    }
+}
+
+fn Vm.exec_foreach(mut vm: bloodeman.Vm, is_of: bool, name: u64, iter_e: u64, body: u64, env: u64, this: bloodeman.Value) -> bloodeman.Flow fails { bloodeman.JsError } {
+    let iter = vm.eval_expr(iter_e, env, this)?
+    if is_of {
+        match iter {
+            .Obj(oid) => {
+                match vm.objs[oid].kind {
+                    .Array(aid) => {
+                        let n = vm.arrays[aid].len()
+                        for i in 0..n {
+                            let v = vm.arrays[aid][i]
+                            vm.env_declare(env, name, v)
+                            let f = vm.exec_stmt(body, env, this)?
+                            match f {
+                                .Break => { return .Normal }
+                                .Return(rv) => { return .Return(rv) }
+                                _ => {}
+                            }
+                        }
+                        return .Normal
+                    }
+                    _ => {}
+                }
+                let tk = vm.strs[vm.intern("__iter")].clone()
+                let _ = tk
+                fail vm.type_error("object is not iterable")
+            }
+            .Str(sid) => {
+                let s = vm.strs[sid].clone()
+                for c: u32 in s.chars() {
+                    let ch = std.text.from_scalar(c)
+                    let id = vm.intern(ch)
+                    vm.env_declare(env, name, .Str(id))
+                    let f = vm.exec_stmt(body, env, this)?
+                    match f {
+                        .Break => { return .Normal }
+                        .Return(rv) => { return .Return(rv) }
+                        _ => {}
+                    }
+                }
+                bloodeman.Flow.Normal
+            }
+            _ => fail vm.type_error("value is not iterable"),
+        }
+    } else {
+        let keys = Vec.with_capacity(8)
+        match iter {
+            .Obj(oid) => {
+                match vm.objs[oid].kind {
+                    .Array(aid) => {
+                        let n = vm.arrays[aid].len()
+                        for i in 0..n {
+                            let ks = format_num(i.to_f64())
+                            keys.push(bloodeman.Value.Str(vm.intern(ks)))
+                        }
+                    }
+                    _ => {}
+                }
+                let n = vm.objs[oid].props.len()
+                for i in 0..n {
+                    let kid = vm.objs[oid].props[i].0
+                    keys.push(bloodeman.Value.Str(kid))
+                }
+            }
+            .Undefined => {}
+            .Null => {}
+            _ => {}
+        }
+        let n = keys.len()
+        for i in 0..n {
+            let kv = keys[i]
+            vm.env_declare(env, name, kv)
+            let f = vm.exec_stmt(body, env, this)?
+            match f {
+                .Break => { return .Normal }
+                .Return(rv) => { return .Return(rv) }
+                _ => {}
+            }
+        }
+        bloodeman.Flow.Normal
+    }
+}
+
+fn Vm.exec_try(mut vm: bloodeman.Vm, tb: u64, cp: u64, cb: u64, fb: u64, env: u64, this: bloodeman.Value) -> bloodeman.Flow fails { bloodeman.JsError } {
+    let failed = false
+    let mut_flow = bloodeman.Flow.Normal
+    let res = try {
+        vm.exec_block(tb, env, this)?
+    } catch {
+        bloodeman.JsError { message: m } => {
+            failed = true
+            vm.set_pending_message(m)
+            bloodeman.Flow.Normal
+        }
+    }
+    mut_flow = res
+    if failed {
+        if cb != bloodeman.NONE {
+            let cenv = vm.env_new(env)
+            let ev = vm.take_pending()
+            if cp != bloodeman.NONE {
+                vm.env_declare(cenv, cp, ev)
+            }
+            let cf = vm.exec_block(cb, cenv, this)?
+            match cf {
+                .Normal => {}
+                _ => return cf
+            }
+            mut_flow = bloodeman.Flow.Normal
+        }
+    }
+    if fb != bloodeman.NONE {
+        let ff = vm.exec_block(fb, env, this)?
+        match ff {
+            .Normal => {}
+            _ => return ff
+        }
+    }
+    if failed && cb == bloodeman.NONE {
+        return fail vm.raise_from_pending()
+    }
+    mut_flow
+}
+
+fn Vm.exec_switch(mut vm: bloodeman.Vm, disc: u64, cases: u64, env: u64, this: bloodeman.Value) -> bloodeman.Flow fails { bloodeman.JsError } {
+    let dv = vm.eval_expr(disc, env, this)?
+    let n = vm.lists[cases].len()
+    let count = n / 2
+    let mut_start: u64 = bloodeman.NONE
+    let mut_default: u64 = bloodeman.NONE
+    for i in 0..count {
+        let texpr = vm.lists[cases][i * 2]
+        if texpr == bloodeman.NONE {
+            mut_default = i
+        } else if mut_start == bloodeman.NONE {
+            let tv = vm.eval_expr(texpr, env, this)?
+            if vm.strict_eq(dv, tv) {
+                mut_start = i
+            }
+        }
+    }
+    let start = if mut_start != bloodeman.NONE { mut_start } else { mut_default }
+    if start == bloodeman.NONE {
+        return bloodeman.Flow.Normal
+    }
+    for i in start..count {
+        let blist = vm.lists[cases][i * 2 + 1]
+        let f = vm.exec_block(blist, env, this)?
+        match f {
+            .Break => { return bloodeman.Flow.Normal }
+            .Continue => { return bloodeman.Flow.Continue }
+            .Return(v) => { return bloodeman.Flow.Return(v) }
+            .Normal => {}
+        }
+    }
+    bloodeman.Flow.Normal
+}
+
+// ----------------------------------------------------------------- calls ---
+
+pub fn Vm.call_value(mut vm: bloodeman.Vm, callee: bloodeman.Value, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    match callee {
+        .Obj(oid) => {
+            match vm.objs[oid].kind {
+                .Func(cid) => vm.call_closure(cid, this, args)?
+                .Native(nid) => {
+                    let nm = vm.strs[nid].clone()
+                    vm.call_native(nm, this, args)?
+                }
+                _ => fail vm.type_error("value is not a function"),
+            }
+        }
+        _ => fail vm.type_error("value is not a function"),
+    }
+}
+
+pub fn Vm.call_closure(mut vm: bloodeman.Vm, cid: u64, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    let cl = vm.closures[cid]
+    let nparams = vm.funcs[cl.def].params.len()
+    let body = vm.funcs[cl.def].body
+    let body_expr = vm.funcs[cl.def].body_expr
+    let call_env = vm.env_new(cl.env)
+    let call_this = if cl.is_arrow { cl.this } else { this }
+    for i in 0..nparams {
+        let pid = vm.funcs[cl.def].params[i]
+        let v: bloodeman.Value = if i < args.len() { args[i] } else { bloodeman.Value.Undefined }
+        vm.env_declare(call_env, pid, v)
+    }
+    let nargs = args.len()
+    let elems = Vec.with_capacity(nargs)
+    for i in 0..nargs {
+        elems.push(args[i])
+    }
+    let arr = vm.new_array(move elems)
+    let kn = vm.intern("arguments")
+    vm.env_declare(call_env, kn, bloodeman.Value.Obj(arr))
+    if body_expr != bloodeman.NONE {
+        return vm.eval_expr(body_expr, call_env, call_this)?
+    }
+    let flow = vm.exec_block(body, call_env, call_this)?
+    match flow {
+        .Return(v) => v
+        _ => bloodeman.Value.Undefined
+    }
+}
+
+pub fn Vm.construct(mut vm: bloodeman.Vm, callee: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    match callee {
+        .Obj(oid) => {
+            match vm.objs[oid].kind {
+                .Native(nid) => {
+                    let nm = vm.strs[nid].clone()
+                    vm.construct_native(nm, args)?
+                }
+                .Func(cid) => {
+                    let proto = vm.func_prototype(oid)
+                    let newid = vm.new_plain()
+                    vm.objs[newid].proto = proto
+                    let r = vm.call_closure(cid, bloodeman.Value.Obj(newid), args)?
+                    match r {
+                        .Obj(_) => r
+                        _ => bloodeman.Value.Obj(newid)
+                    }
+                }
+                _ => fail vm.type_error("value is not a constructor"),
+            }
+        }
+        _ => fail vm.type_error("value is not a constructor"),
+    }
+}
+
+/// Execute the parsed program. Returns the completion value.
+pub fn Vm.run(mut vm: bloodeman.Vm) -> bloodeman.Value fails { bloodeman.JsError } {
+    let ms = vm.stmts[vm.main]
+    let main_list = match ms.kind {
+        .Block(l) => l
+        _ => 0
+    }
+    let flow = vm.exec_block(main_list, vm.global_env, bloodeman.Value.Obj(vm.globals))?
+    match flow {
+        .Return(v) => v
+        _ => bloodeman.Value.Undefined
+    }
+}
+
+/// Format an uncaught failure for the command line.
+pub fn Vm.error_text(mut vm: bloodeman.Vm, err: bloodeman.JsError) -> str {
+    if vm.has_pending {
+        let v = vm.take_pending()
+        let s = vm.display(v)
+        "Uncaught ${s}"
+    } else if err.message.len() > 0 {
+        err.message.clone()
+    } else {
+        "Uncaught exception".clone()
+    }
+}

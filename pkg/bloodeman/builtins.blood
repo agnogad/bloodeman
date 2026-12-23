@@ -1,0 +1,1699 @@
+namespace bloodeman
+
+fn arg(args: Vec<bloodeman.Value>, i: u64) -> bloodeman.Value {
+    if i < args.len() { args[i] } else { bloodeman.Value.Undefined }
+}
+
+/// Read an argument as a string (JS ToString).
+fn Vm.arg_str(mut vm: bloodeman.Vm, args: Vec<bloodeman.Value>, i: u64) -> str {
+    let v = arg(args, i)
+    let id = vm.to_str_id(v)
+    vm.strs[id].clone()
+}
+
+/// Read an argument as a number with a default when absent/undefined.
+fn Vm.arg_num(mut vm: bloodeman.Vm, args: Vec<bloodeman.Value>, i: u64, dflt: f64) -> f64 {
+    let v = arg(args, i)
+    match v {
+        .Undefined => dflt
+        _ => vm.to_num(v)
+    }
+}
+
+fn Vm.arg_i64(mut vm: bloodeman.Vm, args: Vec<bloodeman.Value>, i: u64, dflt: i64) -> i64 {
+    let v = arg(args, i)
+    match v {
+        .Undefined => dflt
+        _ => {
+            let n = vm.to_num(v)
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) { 0 } else { std.f64.trunc(n).to_i64() }
+        }
+    }
+}
+
+fn char_to_byte(s: str, ci: u64) -> u64 {
+    let pos: u64 = 0
+    let idx: u64 = 0
+    loop {
+        if idx >= ci || pos >= s.len() { break }
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        idx += 1
+    }
+    pos
+}
+
+fn byte_to_char(s: str, bi: u64) -> u64 {
+    let pos: u64 = 0
+    let idx: u64 = 0
+    loop {
+        if pos >= bi || pos >= s.len() { break }
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        idx += 1
+    }
+    idx
+}
+
+// ----------------------------------------------------------- installation ---
+
+fn Vm.native_oid(vm: bloodeman.Vm, v: bloodeman.Value) -> u64 {
+    match v {
+        .Obj(oid) => oid
+        _ => 0
+    }
+}
+
+fn Vm.set_global(mut vm: bloodeman.Vm, name: str, v: bloodeman.Value) {
+    let id = vm.intern(name)
+    vm.own_set(vm.globals, id, v)
+}
+
+fn Vm.set_member(mut vm: bloodeman.Vm, oid: u64, name: str, v: bloodeman.Value) {
+    let id = vm.intern(name)
+    vm.own_set(oid, id, v)
+}
+
+pub fn Vm.install_builtins(mut vm: bloodeman.Vm) {
+    vm.set_global("undefined", bloodeman.Value.Undefined)
+    vm.set_global("NaN", bloodeman.Value.Num(std.f64.NAN))
+    vm.set_global("Infinity", bloodeman.Value.Num(std.f64.INFINITY))
+    vm.set_global("globalThis", bloodeman.Value.Obj(vm.globals))
+
+    // console
+    let cons = vm.new_plain()
+    vm.set_member(cons, "log", vm.new_native("console.log"))
+    vm.set_member(cons, "error", vm.new_native("console.log"))
+    vm.set_member(cons, "warn", vm.new_native("console.log"))
+    vm.set_member(cons, "info", vm.new_native("console.log"))
+    vm.set_global("console", bloodeman.Value.Obj(cons))
+
+    // Math
+    let math = vm.new_plain()
+    vm.set_member(math, "PI", bloodeman.Value.Num(std.f64.PI))
+    vm.set_member(math, "E", bloodeman.Value.Num(std.f64.E))
+    vm.set_member(math, "LN2", bloodeman.Value.Num(std.f64.ln(2.0)))
+    vm.set_member(math, "LN10", bloodeman.Value.Num(std.f64.ln(10.0)))
+    vm.set_member(math, "SQRT2", bloodeman.Value.Num(std.f64.sqrt(2.0)))
+    let mfns = ["abs", "floor", "ceil", "round", "trunc", "sqrt", "cbrt", "pow", "min", "max",
+        "random", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "log", "log2", "log10",
+        "exp", "sign", "hypot"]
+    for n in mfns {
+        let nm = "Math."
+        std.text.push(mut nm, n)
+        vm.set_member(math, n, vm.new_native(nm))
+    }
+    vm.set_global("Math", bloodeman.Value.Obj(math))
+
+    // JSON
+    let json = vm.new_plain()
+    vm.set_member(json, "stringify", vm.new_native("JSON.stringify"))
+    vm.set_member(json, "parse", vm.new_native("JSON.parse"))
+    vm.set_global("JSON", bloodeman.Value.Obj(json))
+
+    // Object (callable constructor with static members)
+    let objv = vm.new_native("Object")
+    let objc = vm.native_oid(objv)
+    vm.set_member(objc, "keys", vm.new_native("Object.keys"))
+    vm.set_member(objc, "values", vm.new_native("Object.values"))
+    vm.set_member(objc, "entries", vm.new_native("Object.entries"))
+    vm.set_member(objc, "assign", vm.new_native("Object.assign"))
+    vm.set_member(objc, "create", vm.new_native("Object.create"))
+    vm.set_member(objc, "hasOwn", vm.new_native("Object.hasOwn"))
+    vm.set_member(objc, "freeze", vm.new_native("Object.freeze"))
+    vm.set_member(objc, "seal", vm.new_native("Object.seal"))
+    vm.set_global("Object", objv)
+
+    // Array
+    let arrv = vm.new_native("Array")
+    let arrc = vm.native_oid(arrv)
+    vm.set_member(arrc, "isArray", vm.new_native("Array.isArray"))
+    vm.set_member(arrc, "from", vm.new_native("Array.from"))
+    vm.set_member(arrc, "of", vm.new_native("Array.of"))
+    vm.set_global("Array", arrv)
+
+    // String
+    let strv = vm.new_native("String")
+    let strc = vm.native_oid(strv)
+    vm.set_member(strc, "fromCharCode", vm.new_native("String.fromCharCode"))
+    vm.set_member(strc, "fromCodePoint", vm.new_native("String.fromCodePoint"))
+    vm.set_global("String", strv)
+
+    // Number
+    let numv = vm.new_native("Number")
+    let numc = vm.native_oid(numv)
+    vm.set_member(numc, "isNaN", vm.new_native("Number.isNaN"))
+    vm.set_member(numc, "isFinite", vm.new_native("Number.isFinite"))
+    vm.set_member(numc, "isInteger", vm.new_native("Number.isInteger"))
+    vm.set_member(numc, "parseInt", vm.new_native("parseInt"))
+    vm.set_member(numc, "parseFloat", vm.new_native("parseFloat"))
+    vm.set_member(numc, "MAX_SAFE_INTEGER", bloodeman.Value.Num(9007199254740991.0))
+    vm.set_member(numc, "MIN_SAFE_INTEGER", bloodeman.Value.Num(0.0 - 9007199254740991.0))
+    vm.set_member(numc, "EPSILON", bloodeman.Value.Num(std.f64.EPSILON))
+    vm.set_member(numc, "MAX_VALUE", bloodeman.Value.Num(std.f64.MAX))
+    vm.set_member(numc, "MIN_VALUE", bloodeman.Value.Num(std.f64.MIN_POSITIVE))
+    vm.set_member(numc, "NaN", bloodeman.Value.Num(std.f64.NAN))
+    vm.set_member(numc, "POSITIVE_INFINITY", bloodeman.Value.Num(std.f64.INFINITY))
+    vm.set_member(numc, "NEGATIVE_INFINITY", bloodeman.Value.Num(std.f64.NEG_INFINITY))
+    vm.set_global("Number", numv)
+
+    // Boolean
+    let boolv = vm.new_native("Boolean")
+    vm.set_global("Boolean", boolv)
+
+    vm.set_global("parseInt", vm.new_native("parseInt"))
+    vm.set_global("parseFloat", vm.new_native("parseFloat"))
+    vm.set_global("isNaN", vm.new_native("isNaN"))
+    vm.set_global("isFinite", vm.new_native("isFinite"))
+    vm.set_global("Error", vm.new_native("Error"))
+    vm.set_global("TypeError", vm.new_native("TypeError"))
+    vm.set_global("RangeError", vm.new_native("RangeError"))
+    vm.set_global("ReferenceError", vm.new_native("ReferenceError"))
+    vm.set_global("SyntaxError", vm.new_native("SyntaxError"))
+}
+
+// --------------------------------------------------------------- dispatch ---
+
+pub fn Vm.call_native(mut vm: bloodeman.Vm, name: str, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    if name.starts_with("console.") { return vm.native_console(args) }
+    if name.starts_with("Math.") { return vm.native_math(name, args) }
+    if name.starts_with("str.") { return vm.native_str(name, this, args)? }
+    if name.starts_with("arr.") { return vm.native_arr(name, this, args)? }
+    if name.starts_with("num.") { return vm.native_num(name, this, args)? }
+    if name == "bool.toString" || name == "bool.valueOf" { return vm.native_bool(this) }
+    if name.starts_with("fn.") { return vm.native_fn(name, this, args)? }
+    if name.starts_with("obj.") { return vm.native_obj(name, this, args) }
+    if name.starts_with("JSON.") { return vm.native_json(name, args)? }
+    if name.starts_with("Object.") { return vm.native_object(name, args)? }
+    if name.starts_with("Array.") { return vm.native_array(name, args)? }
+    if name.starts_with("String.") { return vm.native_string(name, args) }
+    if name.starts_with("Number.") { return vm.native_number(name, args)? }
+
+    if name == "Object" {
+        let a0 = arg(args, 0)
+        match a0 {
+            .Obj(_) => return a0
+            _ => {
+                let oid = vm.new_plain()
+                return bloodeman.Value.Obj(oid)
+            }
+        }
+    }
+    if name == "Array" { return vm.array_ctor(args) }
+    if name == "String" {
+        if args.len() == 0 {
+            let id = vm.intern("")
+            return bloodeman.Value.Str(id)
+        }
+        let id = vm.to_str_id(args[0])
+        return bloodeman.Value.Str(id)
+    }
+    if name == "Number" {
+        if args.len() == 0 { return bloodeman.Value.Num(0.0) }
+        return bloodeman.Value.Num(vm.to_num(args[0]))
+    }
+    if name == "Boolean" {
+        let b = vm.to_bool(arg(args, 0))
+        return bloodeman.Value.Bool(b)
+    }
+    if name == "parseInt" { return vm.value_parse_int(args, 0) }
+    if name == "parseFloat" { return vm.value_parse_float(args, 0) }
+    if name == "isNaN" {
+        let n = vm.to_num(arg(args, 0))
+        return bloodeman.Value.Bool(std.f64.is_nan(n))
+    }
+    if name == "isFinite" {
+        let n = vm.to_num(arg(args, 0))
+        return bloodeman.Value.Bool(!std.f64.is_nan(n) && !std.f64.is_infinite(n))
+    }
+    if name == "Error" || name == "TypeError" || name == "RangeError" || name == "ReferenceError" || name == "SyntaxError" {
+        let msg = if args.len() > 0 { vm.arg_str(args, 0) } else { "".clone() }
+        return vm.new_error(name, msg)
+    }
+    let msg = "${name} is not a function"
+    fail vm.type_error(msg)
+}
+
+pub fn Vm.construct_native(mut vm: bloodeman.Vm, name: str, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    if name == "Object" { return vm.call_native(name, bloodeman.Value.Undefined, args)? }
+    if name == "Array" { return vm.array_ctor(args) }
+    if name == "String" { return vm.call_native(name, bloodeman.Value.Undefined, args)? }
+    if name == "Number" { return vm.call_native(name, bloodeman.Value.Undefined, args)? }
+    if name == "Boolean" { return vm.call_native(name, bloodeman.Value.Undefined, args)? }
+    if name == "Error" || name == "TypeError" || name == "RangeError" || name == "ReferenceError" || name == "SyntaxError" {
+        let msg = if args.len() > 0 { vm.arg_str(args, 0) } else { "".clone() }
+        return vm.new_error(name, msg)
+    }
+    let msg = "${name} is not a constructor"
+    fail vm.type_error(msg)
+}
+
+// ---------------------------------------------------------------- console ---
+
+fn Vm.native_console(mut vm: bloodeman.Vm, args: Vec<bloodeman.Value>) -> bloodeman.Value {
+    let line = ""
+    for i in 0..args.len() {
+        if i > 0 { std.text.push(mut line, " ") }
+        let s = vm.display(args[i])
+        std.text.push(mut line, s)
+    }
+    std.text.push(mut line, "\n")
+    std.text.push(mut vm.output, line)
+    bloodeman.Value.Undefined
+}
+
+// ------------------------------------------------------------------- Math ---
+
+fn Vm.native_math(mut vm: bloodeman.Vm, name: str, args: Vec<bloodeman.Value>) -> bloodeman.Value {
+    let opname = name[5..].clone()
+    let x = vm.to_num(arg(args, 0))
+    if opname == "abs" { return bloodeman.Value.Num(std.f64.abs(x)) }
+    if opname == "floor" { return bloodeman.Value.Num(std.f64.floor(x)) }
+    if opname == "ceil" { return bloodeman.Value.Num(std.f64.ceil(x)) }
+    if opname == "round" { return bloodeman.Value.Num(std.f64.floor(x + 0.5)) }
+    if opname == "trunc" { return bloodeman.Value.Num(std.f64.trunc(x)) }
+    if opname == "sqrt" { return bloodeman.Value.Num(std.f64.sqrt(x)) }
+    if opname == "cbrt" { return bloodeman.Value.Num(std.f64.cbrt(x)) }
+    if opname == "sin" { return bloodeman.Value.Num(std.f64.sin(x)) }
+    if opname == "cos" { return bloodeman.Value.Num(std.f64.cos(x)) }
+    if opname == "tan" { return bloodeman.Value.Num(std.f64.tan(x)) }
+    if opname == "asin" { return bloodeman.Value.Num(std.f64.asin(x)) }
+    if opname == "acos" { return bloodeman.Value.Num(std.f64.acos(x)) }
+    if opname == "atan" { return bloodeman.Value.Num(std.f64.atan(x)) }
+    if opname == "atan2" {
+        let y = vm.to_num(arg(args, 1))
+        return bloodeman.Value.Num(std.f64.atan2(x, y))
+    }
+    if opname == "log" { return bloodeman.Value.Num(std.f64.ln(x)) }
+    if opname == "log2" { return bloodeman.Value.Num(std.f64.log2(x)) }
+    if opname == "log10" { return bloodeman.Value.Num(std.f64.log10(x)) }
+    if opname == "exp" { return bloodeman.Value.Num(std.f64.exp(x)) }
+    if opname == "pow" {
+        let y = vm.to_num(arg(args, 1))
+        return bloodeman.Value.Num(std.f64.pow(x, y))
+    }
+    if opname == "sign" {
+        if std.f64.is_nan(x) { return bloodeman.Value.Num(std.f64.NAN) }
+        if x > 0.0 { return bloodeman.Value.Num(1.0) }
+        if x < 0.0 { return bloodeman.Value.Num(0.0 - 1.0) }
+        return bloodeman.Value.Num(x)
+    }
+    if opname == "hypot" {
+        let acc: f64 = 0.0
+        for i in 0..args.len() {
+            let v = vm.to_num(args[i])
+            acc += v * v
+        }
+        return bloodeman.Value.Num(std.f64.sqrt(acc))
+    }
+    if opname == "min" || opname == "max" {
+        let is_min = opname == "min"
+        let acc = if is_min { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+        let saw_nan = false
+        for i in 0..args.len() {
+            let v = vm.to_num(args[i])
+            if std.f64.is_nan(v) { saw_nan = true }
+            if is_min {
+                if v < acc { acc = v }
+            } else {
+                if v > acc { acc = v }
+            }
+        }
+        if saw_nan { return bloodeman.Value.Num(std.f64.NAN) }
+        return bloodeman.Value.Num(acc)
+    }
+    if opname == "random" {
+        vm.rng = (vm.rng * 1103515245 + 12345) % 2147483648
+        let r = vm.rng.to_f64() / 2147483648.0
+        return bloodeman.Value.Num(r)
+    }
+    bloodeman.Value.Num(std.f64.NAN)
+}
+
+// --------------------------------------------------------------- strings ---
+
+fn Vm.native_str(mut vm: bloodeman.Vm, name: str, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    let opname = name[4..].clone()
+    let sid = match this {
+        .Str(id) => id
+        _ => vm.to_str_id(this)
+    }
+    let s = vm.strs[sid].clone()
+    if opname == "toString" || opname == "valueOf" {
+        return bloodeman.Value.Str(sid)
+    }
+    if opname == "charAt" {
+        let i = vm.arg_i64(args, 0, 0)
+        let cs = bloodeman.chars_of(s)
+        if i < 0 || i.to_u64() >= cs.len() { return bloodeman.Value.Str(vm.intern("")) }
+        let ch = std.text.from_scalar(cs[i.to_u64()])
+        return bloodeman.Value.Str(vm.intern(ch))
+    }
+    if opname == "charCodeAt" || opname == "codePointAt" {
+        let i = vm.arg_i64(args, 0, 0)
+        let cs = bloodeman.chars_of(s)
+        if i < 0 || i.to_u64() >= cs.len() { return bloodeman.Value.Num(std.f64.NAN) }
+        return bloodeman.Value.Num(cs[i.to_u64()].to_f64())
+    }
+    if opname == "at" {
+        let cs = bloodeman.chars_of(s)
+        let mut_i = vm.arg_i64(args, 0, 0)
+        let n = cs.len().to_i64()
+        if mut_i < 0 { mut_i += n }
+        if mut_i < 0 || mut_i >= n { return bloodeman.Value.Undefined }
+        let ch = std.text.from_scalar(cs[mut_i.to_u64()])
+        return bloodeman.Value.Str(vm.intern(ch))
+    }
+    if opname == "indexOf" || opname == "includes" {
+        let sub = vm.arg_str(args, 0)
+        let from_c = vm.arg_i64(args, 1, 0)
+        let start_b = char_to_byte(s, if from_c < 0 { 0 } else { from_c.to_u64() })
+        let found = try { s.find_from(sub, start_b)? } catch {
+            std.NotFound { .. } => bloodeman.NONE
+        }
+        if opname == "includes" { return bloodeman.Value.Bool(found != bloodeman.NONE) }
+        if found == bloodeman.NONE { return bloodeman.Value.Num(0.0 - 1.0) }
+        return bloodeman.Value.Num(byte_to_char(s, found).to_f64())
+    }
+    if opname == "lastIndexOf" {
+        let sub = vm.arg_str(args, 0)
+        let found = try { s.rfind(sub)? } catch {
+            std.NotFound { .. } => bloodeman.NONE
+        }
+        if found == bloodeman.NONE { return bloodeman.Value.Num(0.0 - 1.0) }
+        return bloodeman.Value.Num(byte_to_char(s, found).to_f64())
+    }
+    if opname == "startsWith" {
+        let sub = vm.arg_str(args, 0)
+        return bloodeman.Value.Bool(s.starts_with(sub))
+    }
+    if opname == "endsWith" {
+        let sub = vm.arg_str(args, 0)
+        return bloodeman.Value.Bool(s.ends_with(sub))
+    }
+    if opname == "slice" {
+        let n = bloodeman.char_count(s).to_i64()
+        let a = norm_or(vm.arg_i64(args, 0, 0), n)
+        let b = norm_or(vm.arg_i64(args, 1, n), n)
+        let out = if b <= a { "".clone() } else { bloodeman.str_slice_chars(s, a, b) }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "substring" {
+        let n = bloodeman.char_count(s).to_i64()
+        let a = clamp_i(vm.arg_i64(args, 0, 0), 0, n)
+        let b = clamp_i(vm.arg_i64(args, 1, n), 0, n)
+        let lo = if a < b { a } else { b }
+        let hi = if a < b { b } else { a }
+        let out = bloodeman.str_slice_chars(s, lo, hi)
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "substr" {
+        let n = bloodeman.char_count(s).to_i64()
+        let mut_a = vm.arg_i64(args, 0, 0)
+        if mut_a < 0 { mut_a += n }
+        if mut_a < 0 { mut_a = 0 }
+        let len = vm.arg_i64(args, 1, n)
+        let hi = if mut_a + len > n { n } else { mut_a + len }
+        let out = if hi <= mut_a { "".clone() } else { bloodeman.str_slice_chars(s, mut_a, hi) }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "toUpperCase" || opname == "toLowerCase" {
+        let up = opname == "toUpperCase"
+        let out = ""
+        for c: u32 in s.chars() {
+            let cc = if up { bloodeman.ascii_upper(c) } else { bloodeman.ascii_lower(c) }
+            std.text.push_scalar(mut out, cc)
+        }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "trim" {
+        let id = vm.intern(s.trim())
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "trimStart" {
+        let id = vm.intern(s.trim_start())
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "trimEnd" {
+        let id = vm.intern(s.trim_end())
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "repeat" {
+        let n = vm.arg_num(args, 0, 0.0)
+        if std.f64.is_nan(n) || n < 0.0 {
+            fail vm.range_error("Invalid count value")
+        }
+        let out = bloodeman.str_repeat(s, std.f64.trunc(n).to_u64())
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "split" {
+        let elems: Vec<bloodeman.Value> = Vec.with_capacity(4)
+        match arg(args, 0) {
+            .Undefined => {
+                elems.push(.Str(sid))
+            }
+            _ => {
+                let sep = vm.arg_str(args, 0)
+                if sep.len() == 0 {
+                    for c: u32 in s.chars() {
+                        let ch = std.text.from_scalar(c)
+                        elems.push(.Str(vm.intern(ch)))
+                    }
+                } else {
+                    let mut_pos: u64 = 0
+                    loop {
+                        let found = try { s.find_from(sep, mut_pos)? } catch {
+                            std.NotFound { .. } => {
+                                let rest = s[mut_pos..].clone()
+                                elems.push(.Str(vm.intern(rest)))
+                                break
+                            }
+                        }
+                        let piece = s[mut_pos..found].clone()
+                        elems.push(.Str(vm.intern(piece)))
+                        mut_pos = found + sep.len()
+                    }
+                }
+            }
+        }
+        let oid = vm.new_array(move elems)
+        return bloodeman.Value.Obj(oid)
+    }
+    if opname == "replace" || opname == "replaceAll" {
+        let from = vm.arg_str(args, 0)
+        let to = vm.arg_str(args, 1)
+        let out = if opname == "replaceAll" { s.replace(from, to) } else { bloodeman.str_replace_first(s, from, to) }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "padStart" || opname == "padEnd" {
+        let target = vm.arg_num(args, 0, 0.0)
+        let n = bloodeman.char_count(s)
+        if std.f64.is_nan(target) || std.f64.trunc(target).to_u64() <= n {
+            return bloodeman.Value.Str(sid)
+        }
+        let want = std.f64.trunc(target).to_u64()
+        let pad = if args.len() > 1 && !(arg(args, 1) is .Undefined) { vm.arg_str(args, 1) } else { " ".clone() }
+        if pad.len() == 0 { return bloodeman.Value.Str(sid) }
+        let need = want - n
+        let fill = bloodeman.str_repeat(pad, need / bloodeman.char_count(pad) + 1)
+        let fill_slice = bloodeman.str_slice_chars(fill, 0, need.to_i64())
+        let out = if opname == "padStart" {
+            let t = ""
+            std.text.push(mut t, fill_slice)
+            std.text.push(mut t, s)
+            t
+        } else {
+            let t = ""
+            std.text.push(mut t, s)
+            std.text.push(mut t, fill_slice)
+            t
+        }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "concat" {
+        let out = s
+        for i in 0..args.len() {
+            let piece = vm.arg_str(args, i)
+            std.text.push(mut out, piece)
+        }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    bloodeman.Value.Undefined
+}
+
+fn norm_or(idx: i64, len: i64) -> i64 {
+    bloodeman.norm_index(idx, len)
+}
+
+fn clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ----------------------------------------------------------------- arrays ---
+
+fn Vm.array_ctor(mut vm: bloodeman.Vm, args: Vec<bloodeman.Value>) -> bloodeman.Value {
+    if args.len() == 1 {
+        match args[0] {
+            .Num(n) => {
+                if !std.f64.is_nan(n) && n >= 0.0 && n == std.f64.floor(n) {
+                    let want = n.to_u64()
+                    let elems: Vec<bloodeman.Value> = Vec.with_capacity(want)
+                    loop {
+                        if elems.len() >= want { break }
+                        elems.push(bloodeman.Value.Undefined)
+                    }
+                    let oid = vm.new_array(move elems)
+                    return bloodeman.Value.Obj(oid)
+                }
+            }
+            _ => {}
+        }
+    }
+    let elems = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        elems.push(args[i])
+    }
+    let oid = vm.new_array(move elems)
+    bloodeman.Value.Obj(oid)
+}
+
+fn Vm.arr_of_this(mut vm: bloodeman.Vm, this: bloodeman.Value) -> u64 fails { bloodeman.JsError } {
+    match this {
+        .Obj(oid) => {
+            match vm.objs[oid].kind {
+                .Array(aid) => aid
+                _ => fail vm.type_error("Array method called on a non-array"),
+            }
+        }
+        _ => fail vm.type_error("Array method called on a non-array"),
+    }
+}
+
+fn make_cb_args(el: bloodeman.Value, i: u64, oid: u64) -> Vec<bloodeman.Value> {
+    let a = Vec.with_capacity(3)
+    a.push(el)
+    a.push(bloodeman.Value.Num(i.to_f64()))
+    a.push(bloodeman.Value.Obj(oid))
+    a
+}
+
+fn Vm.native_arr(mut vm: bloodeman.Vm, name: str, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    let opname = name[4..].clone()
+    let aid = vm.arr_of_this(this)?
+    let oid = match this {
+        .Obj(o) => o
+        _ => 0
+    }
+    if opname == "push" {
+        for i in 0..args.len() {
+            vm.arrays[aid].push(args[i])
+        }
+        return bloodeman.Value.Num(vm.arrays[aid].len().to_f64())
+    }
+    if opname == "pop" {
+        if vm.arrays[aid].len() == 0 { return bloodeman.Value.Undefined }
+        let v = try { vm.arrays[aid].pop()? } catch {
+            std.NotFound { .. } => .Undefined
+        }
+        return v
+    }
+    if opname == "shift" {
+        if vm.arrays[aid].len() == 0 { return bloodeman.Value.Undefined }
+        let first = vm.arrays[aid][0]
+        let n = vm.arrays[aid].len()
+        let rest = vm.arrays[aid].slice(1, n)
+        vm.arrays[aid] = move rest
+        return first
+    }
+    if opname == "unshift" {
+        let out = Vec.with_capacity(args.len() + vm.arrays[aid].len())
+        for i in 0..args.len() {
+            out.push(args[i])
+        }
+        for i in 0..vm.arrays[aid].len() {
+            out.push(vm.arrays[aid][i])
+        }
+        vm.arrays[aid] = move out
+        return bloodeman.Value.Num(vm.arrays[aid].len().to_f64())
+    }
+    if opname == "join" || opname == "toString" {
+        let sep = if args.len() > 0 && !(arg(args, 0) is .Undefined) { vm.arg_str(args, 0) } else { ",".clone() }
+        let out = ""
+        let n = vm.arrays[aid].len()
+        for i in 0..n {
+            if i > 0 { std.text.push(mut out, sep) }
+            let ev = vm.arrays[aid][i]
+            match ev {
+                .Undefined => {}
+                .Null => {}
+                _ => {
+                    let eid = vm.to_str_id(ev)
+                    let es = vm.strs[eid].clone()
+                    std.text.push(mut out, es)
+                }
+            }
+        }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "slice" {
+        let n = vm.arrays[aid].len().to_i64()
+        let a = norm_or(vm.arg_i64(args, 0, 0), n)
+        let b = norm_or(vm.arg_i64(args, 1, n), n)
+        let out: Vec<bloodeman.Value> = Vec.with_capacity(4)
+        if b > a {
+            for i in a.to_u64()..b.to_u64() {
+                out.push(vm.arrays[aid][i])
+            }
+        }
+        let nid = vm.new_array(move out)
+        return bloodeman.Value.Obj(nid)
+    }
+    if opname == "splice" {
+        let n = vm.arrays[aid].len().to_i64()
+        let mut_a = norm_or(vm.arg_i64(args, 0, 0), n)
+        let del = if args.len() > 1 {
+            let d = vm.arg_i64(args, 1, 0)
+            clamp_i(d, 0, n - mut_a)
+        } else {
+            n - mut_a
+        }
+        let removed: Vec<bloodeman.Value> = Vec.with_capacity(4)
+        let kept: Vec<bloodeman.Value> = Vec.with_capacity(8)
+        for i in 0..mut_a.to_u64() {
+            kept.push(vm.arrays[aid][i])
+        }
+        for i in 0..del.to_u64() {
+            removed.push(vm.arrays[aid][mut_a.to_u64() + i])
+        }
+        for i in 2..args.len() {
+            kept.push(args[i])
+        }
+        let after_start = (mut_a + del).to_u64()
+        for i in after_start..vm.arrays[aid].len() {
+            kept.push(vm.arrays[aid][i])
+        }
+        vm.arrays[aid] = move kept
+        let rid = vm.new_array(move removed)
+        return bloodeman.Value.Obj(rid)
+    }
+    if opname == "indexOf" || opname == "includes" {
+        let target = arg(args, 0)
+        let from = vm.arg_i64(args, 1, 0)
+        let n = vm.arrays[aid].len()
+        let mut_i: u64 = if from < 0 {
+            let f = n.to_i64() + from
+            if f < 0 { 0 } else { f.to_u64() }
+        } else { from.to_u64() }
+        loop {
+            if mut_i >= n { break }
+            if vm.strict_eq(vm.arrays[aid][mut_i], target) {
+                if opname == "includes" { return bloodeman.Value.Bool(true) }
+                return bloodeman.Value.Num(mut_i.to_f64())
+            }
+            mut_i += 1
+        }
+        if opname == "includes" { return bloodeman.Value.Bool(false) }
+        return bloodeman.Value.Num(0.0 - 1.0)
+    }
+    if opname == "lastIndexOf" {
+        let target = arg(args, 0)
+        let n = vm.arrays[aid].len()
+        let mut_i = n
+        loop {
+            if mut_i == 0 { break }
+            mut_i -= 1
+            if vm.strict_eq(vm.arrays[aid][mut_i], target) {
+                return bloodeman.Value.Num(mut_i.to_f64())
+            }
+        }
+        return bloodeman.Value.Num(0.0 - 1.0)
+    }
+    if opname == "at" {
+        let n = vm.arrays[aid].len().to_i64()
+        let mut_i = vm.arg_i64(args, 0, 0)
+        if mut_i < 0 { mut_i += n }
+        if mut_i < 0 || mut_i >= n { return bloodeman.Value.Undefined }
+        return vm.arrays[aid][mut_i.to_u64()]
+    }
+    if opname == "reverse" {
+        let n = vm.arrays[aid].len()
+        let lo: u64 = 0
+        let mut_hi = n
+        loop {
+            if lo >= mut_hi { break }
+            mut_hi -= 1
+            let t = vm.arrays[aid][lo]
+            vm.arrays[aid][lo] = vm.arrays[aid][mut_hi]
+            vm.arrays[aid][mut_hi] = t
+            lo += 1
+        }
+        return bloodeman.Value.Obj(oid)
+    }
+    if opname == "concat" {
+        let out = Vec.with_capacity(vm.arrays[aid].len() + 4)
+        for i in 0..vm.arrays[aid].len() {
+            out.push(vm.arrays[aid][i])
+        }
+        for i in 0..args.len() {
+            match args[i] {
+                .Obj(oid2) => {
+                    match vm.objs[oid2].kind {
+                        .Array(aid2) => {
+                            for j in 0..vm.arrays[aid2].len() {
+                                out.push(vm.arrays[aid2][j])
+                            }
+                        }
+                        _ => out.push(args[i])
+                    }
+                }
+                _ => out.push(args[i])
+            }
+        }
+        let nid = vm.new_array(move out)
+        return bloodeman.Value.Obj(nid)
+    }
+    if opname == "fill" {
+        let val = arg(args, 0)
+        let n = vm.arrays[aid].len().to_i64()
+        let a = norm_or(vm.arg_i64(args, 1, 0), n)
+        let b = norm_or(vm.arg_i64(args, 2, n), n)
+        if b > a {
+            for i in a.to_u64()..b.to_u64() {
+                vm.arrays[aid][i] = val
+            }
+        }
+        return bloodeman.Value.Obj(oid)
+    }
+    if opname == "sort" {
+        let has_cmp = args.len() > 0 && !(arg(args, 0) is .Undefined)
+        let cmpf = arg(args, 0)
+        let n = vm.arrays[aid].len()
+        if n > 1 {
+            let i: u64 = 1
+            loop {
+                if i >= n { break }
+                let mut_j = i
+                loop {
+                    if mut_j == 0 { break }
+                    let prev = vm.arrays[aid][mut_j - 1]
+                    let cur = vm.arrays[aid][mut_j]
+                    let ord: f64 = if has_cmp {
+                        let cargs = Vec.with_capacity(2)
+                        cargs.push(prev)
+                        cargs.push(cur)
+                        let r = vm.call_value(cmpf, bloodeman.Value.Undefined, cargs)?
+                        vm.to_num(r)
+                    } else {
+                        let pid = vm.to_str_id(prev)
+                        let cid = vm.to_str_id(cur)
+                        let ps = vm.strs[pid].clone()
+                        let cs = vm.strs[cid].clone()
+                        let r = std.text.cmp(ps, cs)
+                        if r is .Greater { 1.0 } else { 0.0 }
+                    }
+                    if ord > 0.0 {
+                        vm.arrays[aid][mut_j - 1] = cur
+                        vm.arrays[aid][mut_j] = prev
+                        mut_j -= 1
+                    } else {
+                        break
+                    }
+                }
+                i += 1
+            }
+        }
+        return bloodeman.Value.Obj(oid)
+    }
+    if opname == "flat" {
+        let depth = vm.arg_i64(args, 0, 1)
+        let out = vm.flat_elems(aid, depth)
+        let nid = vm.new_array(move out)
+        return bloodeman.Value.Obj(nid)
+    }
+    if opname == "forEach" || opname == "map" || opname == "filter" || opname == "some" || opname == "every" || opname == "find" || opname == "findIndex" || opname == "findLast" {
+        let cb = arg(args, 0)
+        let cb_this = arg(args, 1)
+        let n = vm.arrays[aid].len()
+        let out: Vec<bloodeman.Value> = Vec.with_capacity(n)
+        let mut_i: u64 = 0
+        loop {
+            if mut_i >= n { break }
+            let el: bloodeman.Value = if mut_i < vm.arrays[aid].len() {
+                vm.arrays[aid][mut_i]
+            } else {
+                .Undefined
+            }
+            let cargs = make_cb_args(el, mut_i, oid)
+            let r = vm.call_value(cb, cb_this, cargs)?
+            if opname == "forEach" {
+            } else if opname == "map" {
+                out.push(r)
+            } else if opname == "filter" {
+                if vm.to_bool(r) { out.push(el) }
+            } else if opname == "some" {
+                if vm.to_bool(r) { return bloodeman.Value.Bool(true) }
+            } else if opname == "every" {
+                if !vm.to_bool(r) { return bloodeman.Value.Bool(false) }
+            } else if opname == "find" {
+                if vm.to_bool(r) { return el }
+            } else if opname == "findIndex" {
+                if vm.to_bool(r) { return bloodeman.Value.Num(mut_i.to_f64()) }
+            } else if opname == "findLast" {
+                if vm.to_bool(r) { out.push(el) }
+            }
+            mut_i += 1
+        }
+        if opname == "some" { return bloodeman.Value.Bool(false) }
+        if opname == "every" { return bloodeman.Value.Bool(true) }
+        if opname == "find" || opname == "findIndex" || opname == "findLast" {
+            if opname == "findIndex" { return bloodeman.Value.Num(0.0 - 1.0) }
+            if out.len() > 0 { return out[out.len() - 1] }
+            return bloodeman.Value.Undefined
+        }
+        if opname == "forEach" { return bloodeman.Value.Undefined }
+        let nid = vm.new_array(move out)
+        return bloodeman.Value.Obj(nid)
+    }
+    if opname == "reduce" || opname == "reduceRight" {
+        let cb = arg(args, 0)
+        let n = vm.arrays[aid].len()
+        if n == 0 && args.len() < 2 {
+            fail vm.type_error("Reduce of empty array with no initial value")
+        }
+        let right = opname == "reduceRight"
+        let has_init = args.len() >= 2
+        let cargs = Vec.with_capacity(4)
+        if !right {
+            let acc: bloodeman.Value = if has_init { args[1] } else { vm.arrays[aid][0] }
+            let start: u64 = if has_init { 0 } else { 1 }
+            for i in start..n {
+                cargs.clear()
+                cargs.push(acc)
+                cargs.push(vm.arrays[aid][i])
+                cargs.push(bloodeman.Value.Num(i.to_f64()))
+                cargs.push(bloodeman.Value.Obj(oid))
+                acc = vm.call_value(cb, bloodeman.Value.Undefined, cargs)?
+            }
+            return acc
+        }
+        let acc: bloodeman.Value = if has_init { args[1] } else { vm.arrays[aid][n - 1] }
+        let stop: u64 = if has_init { 0 } else { 1 }
+        let i: u64 = n
+        loop {
+            if i <= stop { break }
+            i -= 1
+            cargs.clear()
+            cargs.push(acc)
+            cargs.push(vm.arrays[aid][i])
+            cargs.push(bloodeman.Value.Num(i.to_f64()))
+            cargs.push(bloodeman.Value.Obj(oid))
+            acc = vm.call_value(cb, bloodeman.Value.Undefined, cargs)?
+        }
+        return acc
+    }
+    bloodeman.Value.Undefined
+}
+
+fn Vm.flat_elems(mut vm: bloodeman.Vm, aid: u64, depth: i64) -> Vec<bloodeman.Value> {
+    let out = Vec.with_capacity(vm.arrays[aid].len() + 4)
+    for i in 0..vm.arrays[aid].len() {
+        let el = vm.arrays[aid][i]
+        let mut_flattened = false
+        if depth > 0 {
+            match el {
+                .Obj(oid) => {
+                    match vm.objs[oid].kind {
+                        .Array(cid) => {
+                            let sub = vm.flat_elems(cid, depth - 1)
+                            for j in 0..sub.len() {
+                                out.push(sub[j])
+                            }
+                            mut_flattened = true
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !mut_flattened {
+            out.push(el)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- numbers ---
+
+fn Vm.native_num(mut vm: bloodeman.Vm, name: str, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    let opname = name[4..].clone()
+    let n = match this {
+        .Num(x) => x
+        _ => vm.to_num(this)
+    }
+    if opname == "valueOf" { return bloodeman.Value.Num(n) }
+    if opname == "toString" {
+        let radix = vm.arg_i64(args, 0, 10)
+        if radix == 10 || radix < 2 || radix > 36 {
+            let s = format_num(n)
+            let id = vm.intern(s)
+            return bloodeman.Value.Str(id)
+        }
+        if n == std.f64.floor(n) && std.f64.abs(n) < 9.0e15 {
+            let s = int_to_base(n.to_i64(), radix.to_u64())
+            let id = vm.intern(s)
+            return bloodeman.Value.Str(id)
+        }
+        let s = format_num(n)
+        let id = vm.intern(s)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "toFixed" {
+        let digits = vm.arg_i64(args, 0, 0)
+        if digits < 0 || digits > 100 {
+            fail vm.range_error("toFixed() digits argument must be between 0 and 100")
+        }
+        let s = fixed_str(n, digits.to_u64())
+        let id = vm.intern(s)
+        return bloodeman.Value.Str(id)
+    }
+    bloodeman.Value.Undefined
+}
+
+fn int_to_base(n: i64, base: u64) -> str {
+    if n == 0 { return "0".clone() }
+    let neg = n < 0
+    let mut_x: u64 = if neg { (0 - n).to_u64() } else { n.to_u64() }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let buf = ""
+    loop {
+        if mut_x == 0 { break }
+        let d = mut_x % base
+        let ch = std.text.from_scalar(digits.byte(d).to_u32())
+        std.text.push(mut buf, ch)
+        mut_x = mut_x / base
+    }
+    let out = if neg { "".clone() } else { "".clone() }
+    if neg { std.text.push(mut out, "-") }
+    let i = buf.len()
+    loop {
+        if i == 0 { break }
+        let ch = buf[i - 1..i].clone()
+        std.text.push(mut out, ch)
+        i -= 1
+    }
+    out
+}
+
+fn fixed_str(n: f64, digits: u64) -> str {
+    if std.f64.is_nan(n) { return "NaN" }
+    if std.f64.is_infinite(n) { if n > 0.0 { return "Infinity" } else { return "-Infinity" } }
+    let neg = n < 0.0 || (n == 0.0 && 1.0 / n < 0.0)
+    let ax = std.f64.abs(n)
+    if digits == 0 {
+        let r = std.f64.floor(ax + 0.5)
+        let s = format_num(r)
+        if neg { return "-${s}" }
+        return s
+    }
+    if ax >= 1.0e15 {
+        return format_num(n)
+    }
+    let factor = std.f64.pow(10.0, digits.to_f64())
+    let scaled = std.f64.floor(ax * factor + 0.5)
+    let int_part = std.f64.floor(scaled / factor)
+    let frac = scaled - int_part * factor
+    let int_s = format_num(int_part)
+    let frac_s = ""
+    let fv = frac.to_u64()
+    let fs = "${fv}"
+    let pad: u64 = if fs.len() >= digits { 0 } else { digits - fs.len() }
+    for _ in 0..pad {
+        std.text.push(mut frac_s, "0")
+    }
+    std.text.push(mut frac_s, fs)
+    let out = if neg { "-".clone() } else { "".clone() }
+    std.text.push(mut out, int_s)
+    std.text.push(mut out, ".")
+    std.text.push(mut out, frac_s)
+    out
+}
+
+// ---------------------------------------------------------------- bools ----
+
+fn Vm.native_bool(mut vm: bloodeman.Vm, this: bloodeman.Value) -> bloodeman.Value {
+    let b = match this {
+        .Bool(x) => x
+        _ => vm.to_bool(this)
+    }
+    let id = if b { vm.intern("true") } else { vm.intern("false") }
+    bloodeman.Value.Str(id)
+}
+
+// ------------------------------------------------------------ functions ----
+
+fn Vm.native_fn(mut vm: bloodeman.Vm, name: str, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    let opname = name[3..].clone()
+    if opname == "call" {
+        let this_arg = arg(args, 0)
+        let rest = Vec.with_capacity(if args.len() > 0 { args.len() - 1 } else { 0 })
+        for i in 1..args.len() {
+            rest.push(args[i])
+        }
+        return vm.call_value(this, this_arg, rest)?
+    }
+    if opname == "apply" {
+        let this_arg = arg(args, 0)
+        let list = arg(args, 1)
+        let rest: Vec<bloodeman.Value> = Vec.with_capacity(4)
+        match list {
+            .Obj(oid) => {
+                match vm.objs[oid].kind {
+                    .Array(aid) => {
+                        for i in 0..vm.arrays[aid].len() {
+                            rest.push(vm.arrays[aid][i])
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return vm.call_value(this, this_arg, rest)?
+    }
+    fail vm.type_error("unsupported function method")
+}
+
+// -------------------------------------------------------------- objects ----
+
+fn Vm.native_obj(mut vm: bloodeman.Vm, name: str, this: bloodeman.Value, args: Vec<bloodeman.Value>) -> bloodeman.Value {
+    let opname = name[4..].clone()
+    if opname == "valueOf" { return this }
+    if opname == "toString" {
+        let tag = match this {
+            .Undefined => "Undefined"
+            .Null => "Null"
+            .Bool(_) => "Boolean"
+            .Num(_) => "Number"
+            .Str(_) => "String"
+            .Obj(oid) => {
+                match vm.objs[oid].kind {
+                    .Array(_) => "Array"
+                    .Func(_) => "Function"
+                    .Native(_) => "Function"
+                    .Error(_) => "Error"
+                    .Plain => "Object"
+                }
+            }
+        }
+        let s = "[object ${tag}]"
+        let id = vm.intern(s)
+        return bloodeman.Value.Str(id)
+    }
+    if opname == "hasOwnProperty" {
+        let key = vm.to_prop_key(arg(args, 0))
+        match this {
+            .Obj(oid) => {
+                match vm.objs[oid].kind {
+                    .Array(aid) => {
+                        let k = vm.strs[key].clone()
+                        if k == "length" { return bloodeman.Value.Bool(true) }
+                        let idx = bloodeman.parse_index_id(k)
+                        if idx != bloodeman.NONE && idx < vm.arrays[aid].len() {
+                            return bloodeman.Value.Bool(true)
+                        }
+                    }
+                    _ => {}
+                }
+                match vm.own_get(oid, key) {
+                    .Some(_) => bloodeman.Value.Bool(true)
+                    .None => bloodeman.Value.Bool(false)
+                }
+            }
+            _ => bloodeman.Value.Bool(false)
+        }
+    } else {
+        bloodeman.Value.Undefined
+    }
+}
+
+// ----------------------------------------------------------------- JSON ----
+
+fn Vm.json_stringify(mut vm: bloodeman.Vm, v: bloodeman.Value) -> bloodeman.Value {
+    let r = vm.json_value(v)
+    match r {
+        .Some(s) => {
+            let id = vm.intern(s)
+            bloodeman.Value.Str(id)
+        }
+        .None => bloodeman.Value.Undefined
+    }
+}
+
+fn json_quote(s: str) -> str {
+    let out = "\""
+    for c: u32 in s.chars() {
+        if c == 34 { std.text.push(mut out, "\\\"") }
+        else if c == 92 { std.text.push(mut out, "\\\\") }
+        else if c == 10 { std.text.push(mut out, "\\n") }
+        else if c == 13 { std.text.push(mut out, "\\r") }
+        else if c == 9 { std.text.push(mut out, "\\t") }
+        else if c < 32 {
+            let hex = "0123456789abcdef"
+            std.text.push(mut out, "\\u00")
+            std.text.push(mut out, hex[7..8])
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+fn Vm.json_value(mut vm: bloodeman.Vm, v: bloodeman.Value) -> Option<str> {
+    match v {
+        .Undefined => .None
+        .Null => .Some("null")
+        .Bool(b) => if b { .Some("true") } else { .Some("false") }
+        .Num(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+                .Some("null")
+            } else {
+                .Some(format_num(n))
+            }
+        }
+        .Str(id) => {
+            let s = vm.strs[id].clone()
+            .Some(json_quote(s))
+        }
+        .Obj(oid) => {
+            match vm.objs[oid].kind {
+                .Func(_) => .None
+                .Native(_) => .None
+                .Array(aid) => {
+                    let out = "["
+                    let n = vm.arrays[aid].len()
+                    for i in 0..n {
+                        if i > 0 { std.text.push(mut out, ",") }
+                        let el = vm.arrays[aid][i]
+                        match vm.json_value(el) {
+                            .Some(s) => std.text.push(mut out, s)
+                            .None => std.text.push(mut out, "null")
+                        }
+                    }
+                    std.text.push(mut out, "]")
+                    .Some(out)
+                }
+                .Plain => {
+                    let out = "{"
+                    let n = vm.objs[oid].props.len()
+                    let wrote: u64 = 0
+                    for i in 0..n {
+                        let key = vm.objs[oid].props[i].0
+                        let val = vm.objs[oid].props[i].1
+                        match vm.json_value(val) {
+                            .Some(s) => {
+                                if wrote > 0 { std.text.push(mut out, ",") }
+                                let ks = vm.strs[key].clone()
+                                std.text.push(mut out, json_quote(ks))
+                                std.text.push(mut out, ":")
+                                std.text.push(mut out, s)
+                                wrote += 1
+                            }
+                            .None => {}
+                        }
+                    }
+                    std.text.push(mut out, "}")
+                    .Some(out)
+                }
+                .Error(_) => {
+                    let out = ""
+                    let _ = out
+                    .Some("{}")
+                }
+            }
+        }
+    }
+}
+
+struct JR {
+    s: str
+    pos: u64
+}
+
+fn is_jws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn JR.skip_ws(mut r: JR) {
+    loop {
+        if r.pos >= r.s.len() { break }
+        if is_jws(r.s.byte(r.pos)) { r.pos += 1 } else { break }
+    }
+}
+
+fn jr_error(mut vm: bloodeman.Vm, msg: str) -> bloodeman.JsError {
+    let e = vm.new_error("SyntaxError", msg)
+    vm.raise(e)
+}
+
+fn JR.read_string(mut r: JR) -> str fails { bloodeman.JsError } {
+    // Assumes current byte is '"'.
+    r.pos += 1
+    let out = ""
+    loop {
+        if r.pos >= r.s.len() { fail bloodeman.JsError { message: "SyntaxError: unterminated string in JSON" } }
+        let b = r.s.byte(r.pos)
+        if b == '"' {
+            r.pos += 1
+            return out
+        }
+        if b == 92 {
+            r.pos += 1
+            if r.pos >= r.s.len() { fail bloodeman.JsError { message: "SyntaxError: bad escape in JSON" } }
+            let e = r.s.byte(r.pos)
+            r.pos += 1
+            if e == 'n' { std.text.push_scalar(mut out, 10) }
+            else if e == 't' { std.text.push_scalar(mut out, 9) }
+            else if e == 'r' { std.text.push_scalar(mut out, 13) }
+            else if e == 'b' { std.text.push_scalar(mut out, 8) }
+            else if e == 'f' { std.text.push_scalar(mut out, 12) }
+            else if e == 'u' {
+                let cp: u32 = 0
+                for _ in 0..4 {
+                    if r.pos >= r.s.len() { fail bloodeman.JsError { message: "SyntaxError: bad unicode escape in JSON" } }
+                    let h = hex_digit(r.s.byte(r.pos))
+                    if h < 0 { fail bloodeman.JsError { message: "SyntaxError: bad unicode escape in JSON" } }
+                    cp = cp * 16 + h.to_u32()
+                    r.pos += 1
+                }
+                std.text.push_scalar(mut out, cp)
+            }
+            else { std.text.push_scalar(mut out, e.to_u32()) }
+        } else if b >= 128 {
+            let dec = std.text.decode_char(r.s, r.pos)
+            std.text.push_scalar(mut out, dec.c)
+            r.pos += dec.len
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+            r.pos += 1
+        }
+    }
+}
+
+fn JR.read_number(mut r: JR) -> f64 fails { bloodeman.JsError } {
+    let start = r.pos
+    if r.pos < r.s.len() && r.s.byte(r.pos) == '-' { r.pos += 1 }
+    while r.pos < r.s.len() {
+        let b = r.s.byte(r.pos)
+        if (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+    let txt = r.s[start..r.pos].clone()
+    let v = try { std.num.parse_f64(txt)? } catch {
+        std.Malformed { .. } => { fail bloodeman.JsError { message: "SyntaxError: invalid number in JSON" } }
+    }
+    v
+}
+
+fn JR.read_value(mut r: JR, mut vm: bloodeman.Vm) -> bloodeman.Value fails { bloodeman.JsError } {
+    r.skip_ws()
+    if r.pos >= r.s.len() { fail jr_error(mut vm, "Unexpected end of JSON input") }
+    let b = r.s.byte(r.pos)
+    if b == '{' {
+        r.pos += 1
+        let oid = vm.new_plain()
+        r.skip_ws()
+        if r.pos < r.s.len() && r.s.byte(r.pos) == '}' {
+            r.pos += 1
+            return .Obj(oid)
+        }
+        loop {
+            r.skip_ws()
+            if r.pos >= r.s.len() || r.s.byte(r.pos) != '"' {
+                fail jr_error(mut vm, "Expected property name in JSON")
+            }
+            let key = r.read_string()?
+            let kid = vm.intern(key)
+            r.skip_ws()
+            if r.pos >= r.s.len() || r.s.byte(r.pos) != ':' {
+                fail jr_error(mut vm, "Expected ':' in JSON")
+            }
+            r.pos += 1
+            let val = r.read_value(mut vm)?
+            vm.own_set(oid, kid, val)
+            r.skip_ws()
+            if r.pos < r.s.len() && r.s.byte(r.pos) == ',' {
+                r.pos += 1
+                continue
+            }
+            if r.pos < r.s.len() && r.s.byte(r.pos) == '}' {
+                r.pos += 1
+                break
+            }
+            fail jr_error(mut vm, "Expected ',' or '}' in JSON")
+        }
+        return .Obj(oid)
+    }
+    if b == '[' {
+        r.pos += 1
+        let elems: Vec<bloodeman.Value> = Vec.with_capacity(4)
+        r.skip_ws()
+        if r.pos < r.s.len() && r.s.byte(r.pos) == ']' {
+            r.pos += 1
+            let oid = vm.new_array(move elems)
+            return .Obj(oid)
+        }
+        loop {
+            let val = r.read_value(mut vm)?
+            elems.push(val)
+            r.skip_ws()
+            if r.pos < r.s.len() && r.s.byte(r.pos) == ',' {
+                r.pos += 1
+                continue
+            }
+            if r.pos < r.s.len() && r.s.byte(r.pos) == ']' {
+                r.pos += 1
+                break
+            }
+            fail jr_error(mut vm, "Expected ',' or ']' in JSON")
+        }
+        let oid = vm.new_array(move elems)
+        return .Obj(oid)
+    }
+    if b == '"' {
+        let s = r.read_string()?
+        let id = vm.intern(s)
+        return .Str(id)
+    }
+    if b == 't' {
+        if r.pos + 4 <= r.s.len() && r.s[r.pos..r.pos + 4] == "true" {
+            r.pos += 4
+            return .Bool(true)
+        }
+        fail jr_error(mut vm, "Invalid token in JSON")
+    }
+    if b == 'f' {
+        if r.pos + 5 <= r.s.len() && r.s[r.pos..r.pos + 5] == "false" {
+            r.pos += 5
+            return .Bool(false)
+        }
+        fail jr_error(mut vm, "Invalid token in JSON")
+    }
+    if b == 'n' {
+        if r.pos + 4 <= r.s.len() && r.s[r.pos..r.pos + 4] == "null" {
+            r.pos += 4
+            return .Null
+        }
+        fail jr_error(mut vm, "Invalid token in JSON")
+    }
+    let n = r.read_number()?
+    bloodeman.Value.Num(n)
+}
+
+fn Vm.native_json(mut vm: bloodeman.Vm, name: str, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    if name == "JSON.stringify" {
+        return vm.json_stringify(arg(args, 0))
+    }
+    let s = vm.arg_str(args, 0)
+    let r = bloodeman.JR { s, pos: 0 }
+    let v = r.read_value(mut vm)?
+    r.skip_ws()
+    if r.pos < r.s.len() {
+        fail jr_error(mut vm, "Unexpected token in JSON")
+    }
+    v
+}
+
+// ---------------------------------------------------------- Object.xyz ----
+
+fn Vm.object_keys(mut vm: bloodeman.Vm, oid: u64, want_values: bool, want_entries: bool) -> Vec<bloodeman.Value> {
+    let out: Vec<bloodeman.Value> = Vec.with_capacity(8)
+    match vm.objs[oid].kind {
+        .Array(aid) => {
+            let n = vm.arrays[aid].len()
+            for i in 0..n {
+                let ks = format_num(i.to_f64())
+                let kid = vm.intern(ks)
+                if want_entries {
+                    let pair: Vec<bloodeman.Value> = Vec.with_capacity(2)
+                    pair.push(.Str(kid))
+                    pair.push(vm.arrays[aid][i])
+                    out.push(.Obj(vm.new_array(move pair)))
+                } else if want_values {
+                    out.push(vm.arrays[aid][i])
+                } else {
+                    out.push(.Str(kid))
+                }
+            }
+        }
+        _ => {}
+    }
+    let n = vm.objs[oid].props.len()
+    for i in 0..n {
+        let kid = vm.objs[oid].props[i].0
+        let val = vm.objs[oid].props[i].1
+        if want_entries {
+            let pair: Vec<bloodeman.Value> = Vec.with_capacity(2)
+            pair.push(.Str(kid))
+            pair.push(val)
+            out.push(.Obj(vm.new_array(move pair)))
+        } else if want_values {
+            out.push(val)
+        } else {
+            out.push(.Str(kid))
+        }
+    }
+    out
+}
+
+fn Vm.native_object(mut vm: bloodeman.Vm, name: str, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    if name == "Object.keys" || name == "Object.values" || name == "Object.entries" {
+        let want_values = name == "Object.values"
+        let want_entries = name == "Object.entries"
+        let out: Vec<bloodeman.Value> = Vec.with_capacity(4)
+        match arg(args, 0) {
+            .Obj(oid) => {
+                let ks = vm.object_keys(oid, want_values, want_entries)
+                for i in 0..ks.len() {
+                    out.push(ks[i])
+                }
+            }
+            _ => {}
+        }
+        let nid = vm.new_array(move out)
+        return bloodeman.Value.Obj(nid)
+    }
+    if name == "Object.assign" {
+        let target = arg(args, 0)
+        match target {
+            .Obj(toid) => {
+                for i in 1..args.len() {
+                    match args[i] {
+                        .Obj(src) => {
+                            let n = vm.objs[src].props.len()
+                            for j in 0..n {
+                                let kid = vm.objs[src].props[j].0
+                                let val = vm.objs[src].props[j].1
+                                vm.own_set(toid, kid, val)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return target
+            }
+            _ => fail vm.type_error("Cannot convert undefined or null to object"),
+        }
+    }
+    if name == "Object.create" {
+        let proto_arg = arg(args, 0)
+        let oid = vm.new_plain()
+        match proto_arg {
+            .Obj(pid) => vm.objs[oid].proto = pid
+            .Null => vm.objs[oid].proto = bloodeman.NONE
+            _ => {}
+        }
+        return bloodeman.Value.Obj(oid)
+    }
+    if name == "Object.hasOwn" {
+        let key = vm.to_prop_key(arg(args, 1))
+        match arg(args, 0) {
+            .Obj(oid) => {
+                match vm.own_get(oid, key) {
+                    .Some(_) => return bloodeman.Value.Bool(true)
+                    .None => return bloodeman.Value.Bool(false)
+                }
+            }
+            _ => return bloodeman.Value.Bool(false),
+        }
+    }
+    if name == "Object.freeze" || name == "Object.seal" {
+        return arg(args, 0)
+    }
+    bloodeman.Value.Undefined
+}
+
+// ----------------------------------------------------------- Array.xyz -----
+
+fn Vm.native_array(mut vm: bloodeman.Vm, name: str, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    if name == "Array.isArray" {
+        match arg(args, 0) {
+            .Obj(oid) => {
+                match vm.objs[oid].kind {
+                    .Array(_) => return bloodeman.Value.Bool(true)
+                    _ => return bloodeman.Value.Bool(false)
+                }
+            }
+            _ => return bloodeman.Value.Bool(false),
+        }
+    }
+    if name == "Array.of" {
+        let elems = Vec.with_capacity(args.len())
+        for i in 0..args.len() {
+            elems.push(args[i])
+        }
+        let oid = vm.new_array(move elems)
+        return bloodeman.Value.Obj(oid)
+    }
+    if name == "Array.from" {
+        let out: Vec<bloodeman.Value> = Vec.with_capacity(8)
+        match arg(args, 0) {
+            .Obj(oid) => {
+                match vm.objs[oid].kind {
+                    .Array(aid) => {
+                        for i in 0..vm.arrays[aid].len() {
+                            out.push(vm.arrays[aid][i])
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Str(sid) => {
+                let s = vm.strs[sid].clone()
+                for c: u32 in s.chars() {
+                    let ch = std.text.from_scalar(c)
+                    out.push(.Str(vm.intern(ch)))
+                }
+            }
+            _ => {}
+        }
+        let oid = vm.new_array(move out)
+        return bloodeman.Value.Obj(oid)
+    }
+    bloodeman.Value.Undefined
+}
+
+// ---------------------------------------------------------- String.xyz -----
+
+fn Vm.native_string(mut vm: bloodeman.Vm, name: str, args: Vec<bloodeman.Value>) -> bloodeman.Value {
+    if name == "String.fromCharCode" || name == "String.fromCodePoint" {
+        let out = ""
+        for i in 0..args.len() {
+            let n = vm.to_num(args[i])
+            if !std.f64.is_nan(n) && n >= 0.0 {
+                let cp = std.f64.trunc(n) % 1114112.0
+                std.text.push_scalar(mut out, cp.to_u32())
+            }
+        }
+        let id = vm.intern(out)
+        return bloodeman.Value.Str(id)
+    }
+    bloodeman.Value.Undefined
+}
+
+// ---------------------------------------------------------- Number.xyz -----
+
+fn Vm.native_number(mut vm: bloodeman.Vm, name: str, args: Vec<bloodeman.Value>) -> bloodeman.Value fails { bloodeman.JsError } {
+    if name == "Number.isNaN" {
+        match arg(args, 0) {
+            .Num(n) => return bloodeman.Value.Bool(std.f64.is_nan(n))
+            _ => return bloodeman.Value.Bool(false),
+        }
+    }
+    if name == "Number.isFinite" {
+        match arg(args, 0) {
+            .Num(n) => return bloodeman.Value.Bool(!std.f64.is_nan(n) && !std.f64.is_infinite(n))
+            _ => return bloodeman.Value.Bool(false),
+        }
+    }
+    if name == "Number.isInteger" {
+        match arg(args, 0) {
+            .Num(n) => {
+                let ok = !std.f64.is_nan(n) && !std.f64.is_infinite(n) && n == std.f64.floor(n)
+                return bloodeman.Value.Bool(ok)
+            }
+            _ => return bloodeman.Value.Bool(false),
+        }
+    }
+    if name == "parseInt" { return vm.value_parse_int(args, 0) }
+    if name == "parseFloat" { return vm.value_parse_float(args, 0) }
+    bloodeman.Value.Undefined
+}
+
+// ------------------------------------------------------------ parseInt -----
+
+fn Vm.value_parse_int(mut vm: bloodeman.Vm, args: Vec<bloodeman.Value>, _unused: u64) -> bloodeman.Value {
+    let s = vm.arg_str(args, 0).trim()
+    let mut_i: u64 = 0
+    let mut_neg = false
+    if mut_i < s.len() && (s.byte(mut_i) == '+' || s.byte(mut_i) == '-') {
+        mut_neg = s.byte(mut_i) == '-'
+        mut_i += 1
+    }
+    let r_arg = vm.to_num(arg(args, 1))
+    let radix: i64 = if std.f64.is_nan(r_arg) || r_arg == 0.0 { 10 } else { std.f64.trunc(r_arg).to_i64() }
+    if radix == 16 && mut_i + 1 < s.len() && s.byte(mut_i) == '0'
+        && (s.byte(mut_i + 1) == 'x' || s.byte(mut_i + 1) == 'X') {
+        mut_i += 2
+    }
+    if radix < 2 || radix > 36 {
+        return bloodeman.Value.Num(std.f64.NAN)
+    }
+    let acc: f64 = 0.0
+    let digits: u64 = 0
+    loop {
+        if mut_i >= s.len() { break }
+        let d = hex_digit(s.byte(mut_i))
+        if d < 0 || d >= radix { break }
+        acc = acc * radix.to_f64() + d.to_f64()
+        digits += 1
+        mut_i += 1
+    }
+    if digits == 0 { return bloodeman.Value.Num(std.f64.NAN) }
+    if mut_neg { bloodeman.Value.Num(0.0 - acc) } else { bloodeman.Value.Num(acc) }
+}
+
+fn Vm.value_parse_float(mut vm: bloodeman.Vm, args: Vec<bloodeman.Value>, _unused: u64) -> bloodeman.Value {
+    let s = vm.arg_str(args, 0).trim()
+    if s.len() == 0 { return bloodeman.Value.Num(std.f64.NAN) }
+    let mut_i: u64 = 0
+    if s.byte(0) == '+' || s.byte(0) == '-' { mut_i = 1 }
+    if s.len() >= mut_i + 8 && s[mut_i..mut_i + 8] == "Infinity" {
+        let neg = s.byte(0) == '-'
+        if neg { return bloodeman.Value.Num(std.f64.NEG_INFINITY) }
+        return bloodeman.Value.Num(std.f64.INFINITY)
+    }
+    let start = 0
+    let mut_seen_dot = false
+    let mut_seen_exp = false
+    let mut_digits: u64 = 0
+    let mut_end: u64 = mut_i
+    loop {
+        if mut_i >= s.len() { break }
+        let b = s.byte(mut_i)
+        if b >= '0' && b <= '9' {
+            mut_digits += 1
+            mut_i += 1
+            mut_end = mut_i
+        } else if b == '.' && !mut_seen_dot && !mut_seen_exp {
+            mut_seen_dot = true
+            mut_i += 1
+        } else if (b == 'e' || b == 'E') && !mut_seen_exp && mut_digits > 0 {
+            mut_seen_exp = true
+            mut_i += 1
+            if mut_i < s.len() && (s.byte(mut_i) == '+' || s.byte(mut_i) == '-') {
+                mut_i += 1
+            }
+        } else {
+            break
+        }
+    }
+    if mut_digits == 0 { return bloodeman.Value.Num(std.f64.NAN) }
+    let txt = s[start..mut_end].clone()
+    let v = try { std.num.parse_f64(txt)? } catch {
+        std.Malformed { .. } => std.f64.NAN
+    }
+    bloodeman.Value.Num(v)
+}

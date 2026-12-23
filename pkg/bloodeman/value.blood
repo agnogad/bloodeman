@@ -1,0 +1,32 @@
+namespace bloodeman
+
+/// Sentinel for "no value / no id" slots in arenas and links.
+pub const NONE: u64 = std.u64.MAX
+
+/// A JavaScript value. Strings and objects live in the VM arenas and are
+/// addressed by index, so values are small and copyable.
+@derive(Copy)
+pub enum Value {
+    Undefined
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(u64)
+    Obj(u64)
+}
+
+/// Runtime failure raised by the engine. A JS `throw` sets `Vm.pending` and
+/// raises an error with an empty message; internal engine errors carry text.
+pub struct JsError {
+    pub message: str
+}
+
+/// Object shape.
+@derive(Copy)
+pub enum ObjKind {
+    Plain
+    Array(u64)
+    Func(u64)
+    Native(u64)
+    Error(u64)
+}

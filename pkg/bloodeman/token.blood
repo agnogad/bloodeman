@@ -1,0 +1,40 @@
+namespace bloodeman
+
+/// Token categories produced by the Bloodeman lexer.
+@derive(Copy, Eq)
+pub enum TokKind {
+    Num
+    Str
+    Ident
+    Keyword
+    Punct
+    TplNoSub
+    TplHead
+    TplMiddle
+    TplTail
+    Eof
+}
+
+/// One lexical token. `text` holds the spelling for identifiers, keywords,
+/// punctuators and the cooked text of strings and template chunks.
+pub struct Token {
+    pub kind: bloodeman.TokKind
+    pub text: str
+    pub num: f64
+    pub line: u64
+    pub nl_before: bool
+}
+
+/// True when `name` is a reserved word in JavaScript.
+pub fn is_keyword(name: str) -> bool {
+    let kws = ["var", "let", "const", "function", "return", "if", "else", "while", "do", "for",
+        "break", "continue", "throw", "try", "catch", "finally", "switch", "case", "default",
+        "new", "delete", "typeof", "void", "in", "instanceof", "this", "null", "true", "false",
+        "class", "extends", "super"]
+    for kw in kws {
+        if kw == name {
+            return true
+        }
+    }
+    false
+}

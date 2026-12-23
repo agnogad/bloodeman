@@ -1,0 +1,138 @@
+namespace bloodeman
+
+@derive(Copy)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Eq
+    Neq
+    StrictEq
+    StrictNeq
+    Lt
+    Le
+    Gt
+    Ge
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    UShr
+    In
+    Instanceof
+    And
+    Or
+    Nullish
+}
+
+@derive(Copy)
+pub enum UnOp {
+    Neg
+    Pos
+    Not
+    BitNot
+    Typeof
+    Void
+    Delete
+}
+
+@derive(Copy)
+pub enum AssignOp {
+    Assign
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    And
+    Or
+    Nullish
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    UShr
+}
+
+/// Expression nodes. Every child is an index into `Program.exprs`, so the
+/// whole tree is copyable and has no recursive layout.
+@derive(Copy)
+pub enum ExprKind {
+    Num(f64)
+    Str(u64)
+    Bool(bool)
+    Null
+    Ident(u64)
+    This
+    Array(u64)
+    Object(u64)
+    Func(u64)
+    Template(u64)
+    Member(u64, u64, bool)
+    Call(u64, u64)
+    New(u64, u64)
+    Unary(bloodeman.UnOp, u64)
+    Binary(bloodeman.BinOp, u64, u64)
+    Assign(bloodeman.AssignOp, u64, u64)
+    Cond(u64, u64, u64)
+    Update(bool, bool, u64)
+    Seq(u64)
+}
+
+@derive(Copy)
+pub struct Expr {
+    pub kind: bloodeman.ExprKind
+    pub line: u64
+}
+
+@derive(Copy)
+pub enum StmtKind {
+    Expr(u64)
+    Empty
+    Block(u64)
+    VarDecl(u64, u64)
+    If(u64, u64, u64)
+    While(u64, u64)
+    DoWhile(u64, u64)
+    For(u64, u64, u64, u64)
+    ForEach(bool, u64, u64, u64)
+    Return(u64)
+    Break
+    Continue
+    Throw(u64)
+    Try(u64, u64, u64, u64)
+    Switch(u64, u64)
+    FuncDecl(u64)
+}
+
+@derive(Copy)
+pub struct Stmt {
+    pub kind: bloodeman.StmtKind
+    pub line: u64
+}
+
+/// Static function description. Dynamic closures (captured environment and
+/// lexical `this`) live in `Vm.closures`.
+pub struct FuncDef {
+    pub name: u64
+    pub params: Vec<u64>
+    pub body: u64
+    pub body_expr: u64
+    pub is_arrow: bool
+}
+
+/// Result of parsing one script.
+pub struct Program {
+    pub strs: Vec<str>
+    pub exprs: Vec<bloodeman.Expr>
+    pub stmts: Vec<bloodeman.Stmt>
+    pub lists: Vec<Vec<u64>>
+    pub funcs: Vec<bloodeman.FuncDef>
+    pub main: u64
+}

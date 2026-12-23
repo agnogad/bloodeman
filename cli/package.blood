@@ -1,0 +1,8 @@
+Package {
+    name: "bloodeman_cli"
+    version: "0.1.0"
+    entry: "bloodeman_cli.main"
+    deps: [
+        Dep { name: "bloodeman", source: .Path { path: "../pkg/bloodeman" } }
+    ]
+}

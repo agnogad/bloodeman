@@ -1,0 +1,41 @@
+namespace bloodeman
+
+/// Bloodeman engine version.
+pub const VERSION: str = "0.1.0"
+
+/// Upstream project this port follows.
+pub const UPSTREAM: str = "lumen 0.1.12"
+
+/// Parse and run one JavaScript script. The returned VM holds the captured
+/// `console.*` output and any globals created by the script.
+pub fn run(src: str) -> bloodeman.Vm fails { bloodeman.JsError } {
+    let prog = bloodeman.parse(src)?
+    let vm = bloodeman.Vm.from_program(move prog)
+    let _ = vm.run()?
+    vm
+}
+
+/// Run a script and return `(output, error)`. Exactly one side is non-empty
+/// when the script writes to the console or fails.
+pub fn evaluate(src: str) -> (str, str) {
+    let parsed = try { bloodeman.parse(src)? } catch {
+        bloodeman.JsError { message: m } => { return ("".clone(), m) }
+    }
+    let vm = bloodeman.Vm.from_program(move parsed)
+    let err_msg = ""
+    let failed = false
+    let res = try {
+        let _ = vm.run()?
+        false
+    } catch {
+        bloodeman.JsError { message: m } => {
+            err_msg = m
+            true
+        }
+    }
+    if failed || res {
+        let text = vm.error_text(bloodeman.JsError { message: err_msg })
+        return ("".clone(), text)
+    }
+    (vm.output.clone(), "".clone())
+}

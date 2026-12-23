@@ -1,0 +1,125 @@
+namespace bloodeman
+
+/// Unicode scalar values of `s`.
+pub fn chars_of(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity(s.len())
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+/// Build a string from Unicode scalar values.
+pub fn chars_to_str(cs: Vec<u32>) -> str {
+    let out = ""
+    for c in cs {
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// Slice a string by character index. Negative indices count from the end.
+pub fn str_slice_chars(s: str, from: i64, to: i64) -> str {
+    let cs = chars_of(s)
+    let n = cs.len().to_i64()
+    let a = norm_index(from, n)
+    let b = norm_index(to, n)
+    if b <= a { return "" }
+    let out = ""
+    for i in a..b {
+        std.text.push_scalar(mut out, cs[i.to_u64()])
+    }
+    out
+}
+
+pub fn norm_index(idx: i64, len: i64) -> i64 {
+    if idx < 0 {
+        let v = len + idx
+        if v < 0 { 0 } else { v }
+    } else if idx > len {
+        len
+    } else {
+        idx
+    }
+}
+
+pub fn clamp_u64(v: i64, lo: u64, hi: u64) -> u64 {
+    if v < lo.to_i64() { lo }
+    else if v > hi.to_i64() { hi }
+    else { v.to_u64() }
+}
+
+/// Convert an ASCII byte to lowercase.
+pub fn ascii_lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Convert an ASCII byte to uppercase.
+pub fn ascii_upper(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+/// Parse a canonical non-negative integer array key. Returns `NONE` when the
+/// text is not a canonical index.
+pub fn parse_index_id(text: str) -> u64 {
+    if text.len() == 0 || text.len() > 16 { return bloodeman.NONE }
+    if text.len() > 1 && text.byte(0) == '0' { return bloodeman.NONE }
+    let v: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return bloodeman.NONE }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    v
+}
+
+/// Repeat `s` `n` times.
+pub fn str_repeat(s: str, n: u64) -> str {
+    let out = str.with_capacity(s.len() * n)
+    for _ in 0..n {
+        std.text.push(mut out, s)
+    }
+    out
+}
+
+/// Replace the first occurrence of `from` in `s`.
+pub fn str_replace_first(s: str, from: str, to: str) -> str {
+    if from.len() == 0 {
+        return str_insert(s, 0, to)
+    }
+    let at = try { s.find(from)? } catch {
+        std.NotFound { .. } => { return s.clone() }
+    }
+    let out = ""
+    std.text.push(mut out, s[0..at])
+    std.text.push(mut out, to)
+    std.text.push(mut out, s[at + from.len()..])
+    out
+}
+
+fn str_insert(s: str, at: u64, piece: str) -> str {
+    let out = ""
+    std.text.push(mut out, s[0..at])
+    std.text.push(mut out, piece)
+    if at < s.len() {
+        std.text.push(mut out, s[at..])
+    }
+    out
+}
+
+test "string helpers slice by characters" {
+    assert bloodeman.char_count("héllo") == 5
+    assert bloodeman.str_slice_chars("hello", 1, 3) == "el"
+    assert bloodeman.str_slice_chars("hello", 0 - 2, 5) == "lo"
+    assert bloodeman.parse_index_id("12") == 12
+    assert bloodeman.parse_index_id("01") == bloodeman.NONE
+    assert bloodeman.parse_index_id("x") == bloodeman.NONE
+}
